@@ -25,6 +25,7 @@ import {
 } from '../holdout/index.js';
 import { auditToolTrace } from '../policy/index.js';
 import {
+  canonicalizePath,
   domainFindingsToCriticFindings,
   domainProbeResultToProbeResult,
   normalizeHoldoutId,
@@ -268,165 +269,208 @@ async function verifyGitRevisionTree(
   }
 }
 
-async function extractTarWithTarCli(
-  tarBuf: Buffer,
-  destDir: string
-): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn('tar', ['-xf', '-', '-C', destDir], {
-      stdio: ['pipe', 'ignore', 'pipe'],
+interface GitTreeBlobEntry {
+  mode: string;
+  oid: string;
+  relPath: string;
+  targetPath: string;
+}
+
+const MAX_CAT_FILE_BATCH_BYTES = 256 * 1024 * 1024;
+const GIT_SNAPSHOT_TIMEOUT_MS = 60_000;
+
+function validateSnapshotRelPath(relPath: string, resolvedDest: string): string {
+  if (
+    !relPath ||
+    relPath.includes('\0') ||
+    relPath.startsWith('/') ||
+    relPath.startsWith('\\') ||
+    /^[a-zA-Z]:/.test(relPath)
+  ) {
+    throw new Error(`Unsafe git tree path: "${relPath}"`);
+  }
+  const segments = relPath.split(/[\\/]/);
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    throw new Error(`Unsafe git tree path segment in "${relPath}"`);
+  }
+  const targetPath = path.resolve(resolvedDest, ...segments);
+  const rel = path.relative(resolvedDest, targetPath);
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new Error(`Git tree path escapes snapshot root: "${relPath}"`);
+  }
+  return targetPath;
+}
+
+function parseGitLsTreeOutput(
+  stdout: Buffer,
+  resolvedDest: string
+): GitTreeBlobEntry[] {
+  const blobs: GitTreeBlobEntry[] = [];
+  let pos = 0;
+
+  while (pos < stdout.length) {
+    const nulIdx = stdout.indexOf(0x00, pos);
+    const end = nulIdx >= 0 ? nulIdx : stdout.length;
+    const entryBuf = stdout.subarray(pos, end);
+    pos = nulIdx >= 0 ? nulIdx + 1 : stdout.length;
+
+    if (entryBuf.length === 0) continue;
+
+    const tabIdx = entryBuf.indexOf(0x09);
+    if (tabIdx < 0) {
+      throw new Error('Malformed git ls-tree entry: missing tab separator');
+    }
+
+    const meta = entryBuf.subarray(0, tabIdx).toString('utf8');
+    const relPath = entryBuf.subarray(tabIdx + 1).toString('utf8');
+    const metaParts = meta.split(' ');
+    if (metaParts.length !== 3) {
+      throw new Error(`Malformed git ls-tree metadata: "${meta}"`);
+    }
+
+    const [mode, type, oid] = metaParts as [string, string, string];
+    if (!/^[0-9a-f]{40,64}$/i.test(oid)) {
+      throw new Error(`Malformed git object id in ls-tree: "${oid}"`);
+    }
+
+    const targetPath = validateSnapshotRelPath(relPath, resolvedDest);
+
+    if (type === 'commit' || type === 'tree') {
+      // Skip submodule gitlinks and tree entries safely
+      continue;
+    }
+    if (type !== 'blob') {
+      throw new Error(`Unsupported git tree entry type "${type}" for "${relPath}"`);
+    }
+
+    blobs.push({ mode, oid, relPath, targetPath });
+  }
+
+  return blobs;
+}
+
+async function readGitBlobsBatch(
+  repoDir: string,
+  oids: string[]
+): Promise<Map<string, Buffer>> {
+  const uniqueOids = Array.from(new Set(oids));
+  if (uniqueOids.length === 0) {
+    return new Map();
+  }
+
+  const outBuf = await new Promise<Buffer>((resolve, reject) => {
+    const child = spawn('git', ['-C', repoDir, 'cat-file', '--batch'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
     let stderr = '';
+    let settled = false;
+
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finishError(
+        new Error(`git cat-file --batch timed out after ${GIT_SNAPSHOT_TIMEOUT_MS}ms`)
+      );
+    }, GIT_SNAPSHOT_TIMEOUT_MS);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_CAT_FILE_BATCH_BYTES) {
+        child.kill('SIGKILL');
+        finishError(
+          new Error(
+            `git cat-file --batch output exceeded ${MAX_CAT_FILE_BATCH_BYTES} bytes`
+          )
+        );
+        return;
+      }
+      chunks.push(chunk);
+    });
     child.stderr.on('data', (chunk: Buffer) => {
       stderr += chunk.toString('utf8');
     });
-    child.on('error', reject);
+    child.on('error', (err) => finishError(err));
     child.on('close', (code) => {
-      if (code === 0) {
-        resolve();
-      } else {
-        reject(new Error(`tar exited with code ${code}: ${stderr.trim()}`));
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        reject(new Error(`git cat-file --batch exited with code ${code}: ${stderr.trim()}`));
+        return;
       }
+      resolve(Buffer.concat(chunks, totalBytes));
     });
     child.stdin.on('error', () => {
       // ignore EPIPE if child closed early
     });
-    child.stdin.end(tarBuf);
+    child.stdin.end(`${uniqueOids.join('\n')}\n`);
   });
-}
 
-function readTarOctal(buf: Buffer, start: number, len: number): number {
-  const slice = buf.subarray(start, start + len);
-  if (slice[0] !== undefined && (slice[0] & 0x80) !== 0) {
-    // Base-256 big-endian integer
-    let val = 0;
-    for (let i = 1; i < len; i++) {
-      val = val * 256 + slice[i]!;
-    }
-    return val;
-  }
-  const str = slice.toString('utf8').replace(/\0.*$/, '').trim();
-  if (!str) return 0;
-  return parseInt(str, 8) || 0;
-}
-
-function readTarString(buf: Buffer, start: number, len: number): string {
-  const slice = buf.subarray(start, start + len);
-  const nullIdx = slice.indexOf(0);
-  return (nullIdx >= 0 ? slice.subarray(0, nullIdx) : slice).toString('utf8');
-}
-
-function parsePaxRecords(data: Buffer): Record<string, string> {
-  const out: Record<string, string> = {};
-  const text = data.toString('utf8');
-  let pos = 0;
-  while (pos < text.length) {
-    const spaceIdx = text.indexOf(' ', pos);
-    if (spaceIdx < 0) break;
-    const len = parseInt(text.slice(pos, spaceIdx), 10);
-    if (!Number.isFinite(len) || len <= 0) break;
-    const record = text.slice(spaceIdx + 1, pos + len - 1);
-    const eqIdx = record.indexOf('=');
-    if (eqIdx > 0) {
-      out[record.slice(0, eqIdx)] = record.slice(eqIdx + 1);
-    }
-    pos += len;
-  }
-  return out;
-}
-
-async function extractTarBufferPureNode(
-  tarBuf: Buffer,
-  destDir: string
-): Promise<void> {
-  const resolvedDest = path.resolve(destDir);
+  const blobMap = new Map<string, Buffer>();
   let offset = 0;
-  let nextPax: Record<string, string> = {};
-  let nextLongName: string | null = null;
-  let nextLongLink: string | null = null;
+  for (const expectedOid of uniqueOids) {
+    const nlIdx = outBuf.indexOf(0x0a, offset);
+    if (nlIdx < 0) {
+      throw new Error(`Truncated git cat-file --batch header for ${expectedOid}`);
+    }
+    const header = outBuf.subarray(offset, nlIdx).toString('utf8');
+    offset = nlIdx + 1;
 
-  while (offset + 512 <= tarBuf.length) {
-    const header = tarBuf.subarray(offset, offset + 512);
-    offset += 512;
-
-    if (header.every((b) => b === 0)) {
-      break;
+    if (header.endsWith(' missing') || header.endsWith(' ambiguous')) {
+      throw new Error(`Git blob unavailable during snapshot materialization: ${header}`);
     }
 
-    const rawName = readTarString(header, 0, 100);
-    const prefix = readTarString(header, 345, 155);
-    const mode = readTarOctal(header, 100, 8);
-    const headerSize = readTarOctal(header, 124, 12);
-    const typeFlag = String.fromCharCode(header[156] || 0);
-    const rawLink = readTarString(header, 157, 100);
-
-    const paxSize = nextPax.size ? Number(nextPax.size) : undefined;
-    const size =
-      paxSize !== undefined && Number.isFinite(paxSize) ? paxSize : headerSize;
-    const dataBlocksSize = Math.ceil(size / 512) * 512;
-    const data = tarBuf.subarray(offset, offset + size);
-    offset += dataBlocksSize;
-
-    if (typeFlag === 'g') {
-      continue;
+    const match = /^([0-9a-f]{40,64}) (\S+) (\d+)$/i.exec(header);
+    if (!match) {
+      throw new Error(`Malformed git cat-file --batch header: "${header}"`);
     }
-    if (typeFlag === 'x') {
-      nextPax = { ...nextPax, ...parsePaxRecords(data) };
-      continue;
-    }
-    if (typeFlag === 'L') {
-      nextLongName = data.toString('utf8').replace(/\0+$/, '');
-      continue;
-    }
-    if (typeFlag === 'K') {
-      nextLongLink = data.toString('utf8').replace(/\0+$/, '');
-      continue;
+    const actualOid = match[1]!;
+    const type = match[2]!;
+    const sizeStr = match[3]!;
+    if (actualOid !== expectedOid || type !== 'blob') {
+      throw new Error(
+        `Unexpected git cat-file --batch response "${header}" (expected blob ${expectedOid})`
+      );
     }
 
-    const entryName =
-      nextPax.path ?? nextLongName ?? (prefix ? `${prefix}/${rawName}` : rawName);
-    const linkName = nextPax.linkpath ?? nextLongLink ?? rawLink;
-    nextPax = {};
-    nextLongName = null;
-    nextLongLink = null;
-
-    const cleanName = entryName.replace(/^\.\//, '').replace(/\/+$/, '');
-    if (!cleanName || cleanName === '.') continue;
-
-    const targetPath = path.resolve(resolvedDest, cleanName);
-    const rel = path.relative(resolvedDest, targetPath);
-    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-      throw new Error(`Tar entry escapes snapshot root: ${entryName}`);
+    const size = Number(sizeStr);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new Error(`Invalid blob size in git cat-file --batch: "${sizeStr}"`);
+    }
+    if (offset + size + 1 > outBuf.length || outBuf[offset + size] !== 0x0a) {
+      throw new Error(`Truncated or unaligned git blob payload for ${expectedOid}`);
     }
 
-    if (typeFlag === '5') {
-      await fs.mkdir(targetPath, { recursive: true });
-    } else if (typeFlag === '0' || typeFlag === '\0') {
-      await fs.mkdir(path.dirname(targetPath), { recursive: true });
-      await fs.writeFile(targetPath, data);
-      if ((mode & 0o111) !== 0) {
-        await fs.chmod(targetPath, mode & 0o777).catch(() => undefined);
-      }
-    } else if (typeFlag === '2') {
-      await fs.mkdir(path.dirname(targetPath), { recursive: true });
-      await fs.symlink(linkName, targetPath);
-    } else if (typeFlag === '1') {
-      const linkTarget = path.resolve(resolvedDest, linkName.replace(/^\.\//, ''));
-      const linkRel = path.relative(resolvedDest, linkTarget);
-      if (
-        !linkRel ||
-        linkRel === '..' ||
-        linkRel.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(linkRel)
-      ) {
-        throw new Error(`Tar hardlink escapes snapshot root: ${linkName}`);
-      }
-      await fs.mkdir(path.dirname(targetPath), { recursive: true });
-      await fs.link(linkTarget, targetPath);
-    }
+    blobMap.set(expectedOid, outBuf.subarray(offset, offset + size));
+    offset += size + 1;
   }
+
+  if (offset !== outBuf.length) {
+    throw new Error(
+      `Unexpected trailing bytes (${outBuf.length - offset}) in git cat-file --batch output`
+    );
+  }
+  if (blobMap.size !== uniqueOids.length) {
+    throw new Error(
+      `Blob count mismatch from git cat-file --batch: got ${blobMap.size}, expected ${uniqueOids.length}`
+    );
+  }
+
+  return blobMap;
 }
 
+/**
+ * Materializes a git revision directly from its git tree (ls-tree + cat-file --batch)
+ * so .gitattributes export-ignore rules can never omit tracked tests or source files.
+ */
 async function materializeGitSnapshot(
   repoDir: string,
   rev: string,
@@ -434,18 +478,67 @@ async function materializeGitSnapshot(
 ): Promise<string> {
   await verifyGitRevisionTree(repoDir, rev, label);
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tobi-verify-snap-'));
+  const resolvedDest = path.resolve(tmpDir);
   try {
-    const res = await execFileAsync(
+    const lsRes = await execFileAsync(
       'git',
-      ['-C', repoDir, 'archive', '--format=tar', rev],
-      { encoding: 'buffer', maxBuffer: 128 * 1024 * 1024, timeout: 30_000 }
+      ['-C', repoDir, '-c', 'core.quotePath=false', 'ls-tree', '-r', '-z', rev],
+      { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: 30_000 }
     );
-    const tarBuf = res.stdout as unknown as Buffer;
-    try {
-      await extractTarWithTarCli(tarBuf, tmpDir);
-    } catch {
-      await extractTarBufferPureNode(tarBuf, tmpDir);
+    const blobs = parseGitLsTreeOutput(lsRes.stdout as unknown as Buffer, resolvedDest);
+    const blobMap = await readGitBlobsBatch(
+      repoDir,
+      blobs.map((b) => b.oid)
+    );
+
+    const regularBlobs = blobs.filter((b) => b.mode !== '120000');
+    const symlinkBlobs = blobs.filter((b) => b.mode === '120000');
+    let materializedCount = 0;
+
+    for (const entry of regularBlobs) {
+      const content = blobMap.get(entry.oid);
+      if (!content) {
+        throw new Error(`Missing blob payload for ${entry.relPath} (${entry.oid})`);
+      }
+      await fs.mkdir(path.dirname(entry.targetPath), { recursive: true });
+      await fs.writeFile(entry.targetPath, content);
+      if (entry.mode === '100755') {
+        await fs.chmod(entry.targetPath, 0o755);
+      }
+      materializedCount++;
     }
+
+    for (const entry of symlinkBlobs) {
+      const content = blobMap.get(entry.oid);
+      if (!content) {
+        throw new Error(`Missing symlink payload for ${entry.relPath} (${entry.oid})`);
+      }
+      const linkTarget = content.toString('utf8');
+      if (
+        !linkTarget ||
+        linkTarget.includes('\0') ||
+        path.isAbsolute(linkTarget)
+      ) {
+        throw new Error(`Unsafe git symlink target for ${entry.relPath}: "${linkTarget}"`);
+      }
+      const resolvedTarget = path.resolve(path.dirname(entry.targetPath), linkTarget);
+      const rel = path.relative(resolvedDest, resolvedTarget);
+      if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        throw new Error(
+          `Git symlink escapes snapshot root: ${entry.relPath} -> ${linkTarget}`
+        );
+      }
+      await fs.mkdir(path.dirname(entry.targetPath), { recursive: true });
+      await fs.symlink(linkTarget, entry.targetPath);
+      materializedCount++;
+    }
+
+    if (materializedCount !== blobs.length) {
+      throw new Error(
+        `Materialized blob count mismatch for ${label} "${rev}": wrote ${materializedCount}, expected ${blobs.length}`
+      );
+    }
+
     return tmpDir;
   } catch (err) {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -854,24 +947,112 @@ export async function runVerification(
     const executionBaseDir = snapshotBaseDir ?? request.base_workspace_path;
     const executionStageDir = snapshotStageDir ?? request.stage_workspace_path;
 
+    const DOMAIN_DATA_PATH_FIELDS = [
+      'input_path',
+      'dataset_path',
+      'report_path',
+      'fetch_log_path',
+      'registry_path',
+      'document_path',
+      'html_path',
+      'trace_path',
+    ] as const;
+
+    const remapDomainPathToSnapshot = (
+      rawPath: string,
+      origStageDir: string,
+      canonOrigStage: string,
+      snapStageDir: string
+    ): string => {
+      if (!rawPath || rawPath.trim().length === 0) return rawPath;
+      const resolvedCandidate = path.isAbsolute(rawPath)
+        ? path.resolve(rawPath)
+        : path.resolve(origStageDir, rawPath);
+      const canonCandidate = canonicalizePath(resolvedCandidate);
+      const rel = path.relative(canonOrigStage, canonCandidate);
+      const isStrictlyInside =
+        rel !== '' &&
+        rel !== '..' &&
+        !rel.startsWith(`..${path.sep}`) &&
+        !path.isAbsolute(rel);
+      if (!isStrictlyInside) {
+        return rawPath;
+      }
+      return path.resolve(snapStageDir, rel);
+    };
+
     const buildDomainInputs = (): DomainProbeInput[] => {
-      const inputs: DomainProbeInput[] = (request.domain_probes ?? []).map((dp) => ({
-        ...dp,
-        workspace_dir:
+      const canonOrigStage = canonicalizePath(request.stage_workspace_path);
+      const canonOrigBase = canonicalizePath(request.base_workspace_path);
+
+      const inputs: DomainProbeInput[] = (request.domain_probes ?? []).map((dp) => {
+        const usesStageSnapshot =
           isGitRevisionMode &&
+          snapshotStageDir !== null &&
           (!dp.workspace_dir ||
-            path.resolve(dp.workspace_dir) ===
-              path.resolve(request.stage_workspace_path))
-            ? executionStageDir
-            : dp.workspace_dir,
-        base_workspace_dir:
+            canonicalizePath(dp.workspace_dir) === canonOrigStage);
+        const usesBaseSnapshot =
           isGitRevisionMode &&
+          snapshotBaseDir !== null &&
           (!dp.base_workspace_dir ||
-            path.resolve(dp.base_workspace_dir) ===
-              path.resolve(request.base_workspace_path))
+            canonicalizePath(dp.base_workspace_dir) === canonOrigBase);
+
+        let nextData = dp.data;
+        let nextArtifactPaths = dp.artifact_paths;
+
+        const activeStageSnap = snapshotStageDir;
+        if (usesStageSnapshot && activeStageSnap !== null) {
+          if (dp.data) {
+            const remappedData: Record<string, unknown> = { ...dp.data };
+            for (const key of DOMAIN_DATA_PATH_FIELDS) {
+              const val = remappedData[key];
+              if (typeof val === 'string') {
+                remappedData[key] = remapDomainPathToSnapshot(
+                  val,
+                  request.stage_workspace_path,
+                  canonOrigStage,
+                  activeStageSnap
+                );
+              }
+            }
+            if (Array.isArray(remappedData.artifact_paths)) {
+              remappedData.artifact_paths = remappedData.artifact_paths.map((p) =>
+                typeof p === 'string'
+                  ? remapDomainPathToSnapshot(
+                      p,
+                      request.stage_workspace_path,
+                      canonOrigStage,
+                      activeStageSnap
+                    )
+                  : p
+              );
+            }
+            nextData = remappedData;
+          }
+          if (Array.isArray(dp.artifact_paths)) {
+            nextArtifactPaths = dp.artifact_paths.map((p) =>
+              remapDomainPathToSnapshot(
+                p,
+                request.stage_workspace_path,
+                canonOrigStage,
+                activeStageSnap
+              )
+            );
+          }
+        }
+
+        return {
+          ...dp,
+          workspace_dir: usesStageSnapshot ? executionStageDir : dp.workspace_dir,
+          base_workspace_dir: usesBaseSnapshot
             ? executionBaseDir
             : dp.base_workspace_dir,
-      }));
+          ...(nextArtifactPaths !== undefined
+            ? { artifact_paths: nextArtifactPaths }
+            : {}),
+          ...(nextData !== undefined ? { data: nextData } : {}),
+        };
+      });
       const seenDomains = new Set(inputs.map((d) => d.domain));
       for (const domainType of domainTypes) {
         if (!seenDomains.has(domainType)) {

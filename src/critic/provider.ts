@@ -39,8 +39,8 @@ export function detectModelFamily(modelName?: string): ModelFamily {
 /**
  * Computes the maximum critic spend budget per DESIGN.md Section 5:
  * - fast: $0
- * - standard: <= 15% of builder_cost_usd (or project max_cost_pct_of_builder), capped at $0.15
- * - milestone: <= 25% of builder_cost_usd (or project max_cost_pct_of_builder), capped at $0.50
+ * - standard: <= 15% of builder_cost_usd (project max_cost_pct_of_builder cannot exceed 15%), capped at $0.15
+ * - milestone: <= 25% of builder_cost_usd (project max_cost_pct_of_builder cannot exceed 25%), capped at $0.50
  * Strictly honors `projectMaxCostUsd` and `projectMaxCostPctOfBuilder` (including 0) by taking the minimum across all caps.
  */
 export function computeCriticBudgetCap(
@@ -54,13 +54,12 @@ export function computeCriticBudgetCap(
   if (typeof projectMaxCostUsd === 'number' && Number.isFinite(projectMaxCostUsd)) {
     cap = Math.min(cap, Math.max(0, projectMaxCostUsd));
   }
+  const tierHardPct = tier === 'milestone' ? 0.25 : 0.15;
   const effectivePct =
     typeof projectMaxCostPctOfBuilder === 'number' &&
     Number.isFinite(projectMaxCostPctOfBuilder)
-      ? Math.max(0, projectMaxCostPctOfBuilder) / 100
-      : tier === 'milestone'
-        ? 0.25
-        : 0.15;
+      ? Math.min(tierHardPct, Math.max(0, projectMaxCostPctOfBuilder) / 100)
+      : tierHardPct;
   if (effectivePct === 0) {
     cap = 0;
   } else if (builderCostUsd !== undefined && Number.isFinite(builderCostUsd)) {

@@ -341,6 +341,9 @@ interface AssertionSignature {
   meaningfulCallees: Set<string>;
   meaningfulSymbols: Set<string>;
   nonTrivialLiterals: Set<string>;
+  allLiterals: Set<string>;
+  numericLiterals: Set<string>;
+  operatorKind: string | null;
   expression: string | null;
 }
 
@@ -379,10 +382,130 @@ function isNonTrivialLiteral(rawLit: string): boolean {
   return false;
 }
 
+function normalizeLiteralEntry(rawLit: string): { key: string; isNumeric: boolean } {
+  const trimmed = rawLit.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+    (trimmed.startsWith('`') && trimmed.endsWith('`'))
+  ) {
+    if (trimmed.startsWith('"')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (typeof parsed === 'string') {
+          return { key: `str:${parsed}`, isNumeric: false };
+        }
+      } catch {
+        // fall through to raw unquoted slice
+      }
+    }
+    return { key: `str:${trimmed.slice(1, -1)}`, isNumeric: false };
+  }
+  const numClean = trimmed.replace(/_/g, '');
+  const num = Number(numClean);
+  if (numClean.length > 0 && Number.isFinite(num)) {
+    return { key: `num:${num}`, isNumeric: true };
+  }
+  return { key: `raw:${trimmed}`, isNumeric: false };
+}
+
+function stripQuotedStrings(expr: string): string {
+  return expr.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`/g, ' "" ');
+}
+
+function extractLiteralsFromExpression(expr: string): Array<{ key: string; isNumeric: boolean }> {
+  const results: Array<{ key: string; isNumeric: boolean }> = [];
+  const strRe = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g;
+  for (const m of expr.matchAll(strRe)) {
+    results.push(normalizeLiteralEntry(m[0]));
+  }
+  const stripped = stripQuotedStrings(expr);
+  const numRe = /(?<![A-Za-z0-9_])(?:\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?|\.\d+)(?![A-Za-z0-9_])/g;
+  for (const m of stripped.matchAll(numRe)) {
+    results.push(normalizeLiteralEntry(m[0]));
+  }
+  return results;
+}
+
+function extractAssertionOperatorKind(a: AssertionInfo, normalizedExpr: string | null): string | null {
+  const kind = a.kind ?? '';
+  const method = kind.split('.').pop() ?? kind;
+
+  if (kind === 'std_if_check') {
+    if (!normalizedExpr) return 'std_if_other';
+    const stripped = stripQuotedStrings(normalizedExpr);
+    if (/!=/.test(stripped)) return 'std_if_eq';
+    if (/==/.test(stripped)) return 'std_if_neq';
+    return 'std_if_other';
+  }
+
+  if (
+    [
+      'strictEqual',
+      'deepStrictEqual',
+      'deepEqual',
+      'toBe',
+      'toEqual',
+      'toStrictEqual',
+      'assertEqual',
+      'assertDictEqual',
+      'assertListEqual',
+      'assertSetEqual',
+      'assertTupleEqual',
+      'assertSequenceEqual',
+      'Equal',
+      'EqualValues',
+      'Exactly',
+      'JSONEq',
+      'assert_array_equal',
+    ].includes(method)
+  ) {
+    return 'eq';
+  }
+
+  if (
+    ['notStrictEqual', 'notDeepStrictEqual', 'notDeepEqual', 'assertNotEqual', 'NotEqual'].includes(
+      method,
+    )
+  ) {
+    return 'neq';
+  }
+
+  if (['toBeCloseTo', 'isclose', 'approx', 'assert_allclose'].includes(method)) {
+    return 'approx';
+  }
+
+  if (method === 'toBeLessThan') return 'lt';
+  if (method === 'toBeGreaterThan') return 'gt';
+  if (method === 'assertIn') return 'in';
+
+  if (normalizedExpr && (kind === 'assert' || method === 'ok')) {
+    const stripped = stripQuotedStrings(normalizedExpr);
+    const cmpMatch = stripped.match(/(?<![=!<>-])(===|!==|==|!=|<=|>=|<|>)(?![=>])/);
+    if (cmpMatch) {
+      const op = cmpMatch[1];
+      if (op === '===' || op === '==') return 'eq';
+      if (op === '!==' || op === '!=') return 'neq';
+      if (op === '<=') return 'lte';
+      if (op === '>=') return 'gte';
+      if (op === '<') return 'lt';
+      if (op === '>') return 'gt';
+    }
+    if (/\bnot\s+in\b/.test(stripped)) return 'not_in';
+    if (/\bin\b/.test(stripped)) return 'in';
+    if (/\bis\s+not\b/.test(stripped)) return 'is_not';
+    if (/\bis\b/.test(stripped)) return 'is';
+  }
+
+  return null;
+}
+
 function buildAssertionSignature(a: AssertionInfo, fileAst: FileAstAnalysis): AssertionSignature {
   const meaningfulCallees = new Set<string>();
   const meaningfulSymbols = new Set<string>();
   const nonTrivialLiterals = new Set<string>();
+  const allLiterals = new Set<string>();
+  const numericLiterals = new Set<string>();
 
   for (const c of a.callees ?? []) {
     if (!isMeaningfulToken(c)) continue;
@@ -405,15 +528,36 @@ function buildAssertionSignature(a: AssertionInfo, fileAst: FileAstAnalysis): As
     if (isMeaningfulToken(s)) meaningfulSymbols.add(s);
   }
 
-  for (const lit of a.literals ?? []) {
+  const rawLiterals = a.literals ?? [];
+  for (const lit of rawLiterals) {
     if (isNonTrivialLiteral(lit)) nonTrivialLiterals.add(lit);
+    const norm = normalizeLiteralEntry(lit);
+    allLiterals.add(norm.key);
+    if (norm.isNumeric) numericLiterals.add(norm.key);
   }
 
   const expression = a.expression ? a.expression.replace(/\s+/g, ' ').trim() : null;
+  if (expression) {
+    if (rawLiterals.length === 0) {
+      for (const norm of extractLiteralsFromExpression(expression)) {
+        allLiterals.add(norm.key);
+        if (norm.isNumeric) numericLiterals.add(norm.key);
+      }
+    }
+    const stripped = stripQuotedStrings(expression);
+    for (const m of stripped.matchAll(/\b(true|false|null|none|nil)\b/gi)) {
+      const tok = m[1].toLowerCase();
+      allLiterals.add(tok === 'true' || tok === 'false' ? `bool:${tok}` : 'null:null');
+    }
+  }
+
   return {
     meaningfulCallees,
     meaningfulSymbols,
     nonTrivialLiterals,
+    allLiterals,
+    numericLiterals,
+    operatorKind: extractAssertionOperatorKind(a, expression),
     expression,
   };
 }
@@ -450,6 +594,23 @@ function scoreAssertionMigrationMatch(rem: AssertionSignature, cand: AssertionSi
   // Shared literals are ONLY supporting / tie-breaking evidence; never sufficient alone.
   if (calleeOverlap === 0 && symbolOverlap === 0) {
     return 0;
+  }
+
+  // Require compatible comparison/assertion operator and exact preservation of test-case constants.
+  if (rem.operatorKind && cand.operatorKind && rem.operatorKind !== cand.operatorKind) {
+    return 0;
+  }
+
+  for (const lit of rem.allLiterals) {
+    if (!cand.allLiterals.has(lit)) {
+      return 0;
+    }
+  }
+
+  for (const numLit of cand.numericLiterals) {
+    if (!rem.numericLiterals.has(numLit)) {
+      return 0;
+    }
   }
 
   let literalOverlap = 0;

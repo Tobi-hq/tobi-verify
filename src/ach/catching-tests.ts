@@ -5,11 +5,13 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CleanroomRunner } from '../sandbox/index.js';
 import { detectLanguage } from '../tamper/ast-engine.js';
 import { normalizeRelPath } from '../tamper/coverage.js';
@@ -128,6 +130,140 @@ function copyWorkspaceTree(
     }
   }
   return copyState;
+}
+
+const SAFE_NPM_PACKAGE_NAME_RE = /^(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+$/;
+
+function isStrictlyInsideDir(parentDir: string, childPath: string): boolean {
+  const rel = relative(parentDir, childPath);
+  return rel.length > 0 && rel !== '.' && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+function readPackageJsonObject(pkgJsonPath: string): Record<string, unknown> | null {
+  if (!existsSync(pkgJsonPath)) return null;
+  try {
+    if (!lstatSync(pkgJsonPath).isFile()) return null;
+    const parsed = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Ignore unreadable or invalid package.json
+  }
+  return null;
+}
+
+/**
+ * Materialize local `file:` dependencies declared in `rootDir/package.json` into
+ * `rootDir/node_modules/<pkg>` using only files committed inside `rootDir`.
+ * Rejects any path traversal or symlink escape outside `rootDir`.
+ */
+function materializeLocalFileDependencies(rootDir: string, copyState: CopyTreeState): void {
+  const manifest = readPackageJsonObject(join(rootDir, 'package.json'));
+  if (!manifest) return;
+
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(rootDir);
+  } catch {
+    return;
+  }
+
+  const nodeModulesRoot = resolve(rootDir, 'node_modules');
+  for (const section of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
+    const depsObj = manifest[section];
+    if (!depsObj || typeof depsObj !== 'object' || Array.isArray(depsObj)) continue;
+
+    for (const [pkgName, rawSpec] of Object.entries(depsObj as Record<string, unknown>)) {
+      if (typeof rawSpec !== 'string' || !rawSpec.startsWith('file:')) continue;
+      if (!SAFE_NPM_PACKAGE_NAME_RE.test(pkgName) || pkgName.includes('..')) continue;
+
+      const destPkgDir = resolve(nodeModulesRoot, pkgName);
+      if (!isStrictlyInsideDir(nodeModulesRoot, destPkgDir)) continue;
+      if (existsSync(destPkgDir)) continue;
+
+      const rawTarget = rawSpec.slice('file:'.length).trim();
+      if (!rawTarget || isAbsolute(rawTarget)) continue;
+
+      const resolvedTarget = resolve(rootDir, rawTarget);
+      if (!isStrictlyInsideDir(resolve(rootDir), resolvedTarget)) continue;
+      if (!existsSync(resolvedTarget)) continue;
+
+      try {
+        const st = lstatSync(resolvedTarget);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+        const realTarget = realpathSync(resolvedTarget);
+        if (!isStrictlyInsideDir(realRoot, realTarget)) continue;
+      } catch {
+        continue;
+      }
+
+      copyWorkspaceTree(resolvedTarget, destPkgDir, copyState, true);
+    }
+  }
+}
+
+function prepareAchWorkspaceCopy(srcDir: string, destDir: string): CopyTreeState {
+  const copyState = copyWorkspaceTree(srcDir, destDir);
+  materializeLocalFileDependencies(destDir, copyState);
+  return copyState;
+}
+
+function extractMissingPackageSpecifiers(output: string): string[] {
+  const specs: string[] = [];
+  const seen = new Set<string>();
+  const re = /Cannot find (?:package|module) ['"`]([^'"`]+)['"`]/g;
+  for (const match of output.matchAll(re)) {
+    const raw = match[1]?.trim() ?? '';
+    if (!raw || raw.startsWith('.') || raw.startsWith('/') || raw.startsWith('node:') || raw.startsWith('file:')) {
+      continue;
+    }
+    let pkgName: string;
+    if (raw.startsWith('@')) {
+      const parts = raw.split('/');
+      if (parts.length < 2) continue;
+      pkgName = `${parts[0]}/${parts[1]}`;
+    } else {
+      pkgName = raw.split('/')[0] ?? '';
+    }
+    if (!SAFE_NPM_PACKAGE_NAME_RE.test(pkgName) || pkgName.includes('..')) continue;
+    if (!seen.has(pkgName)) {
+      seen.add(pkgName);
+      specs.push(pkgName);
+    }
+  }
+  return specs;
+}
+
+function findUninstalledDeclaredPackage(tempDir: string, output: string): string | null {
+  if (/AssertionError|Assertion failed|ERR_ASSERTION/i.test(output)) {
+    return null;
+  }
+  const manifest = readPackageJsonObject(join(tempDir, 'package.json'));
+  if (!manifest) return null;
+
+  const declared = new Set<string>();
+  for (const section of [
+    'dependencies',
+    'devDependencies',
+    'peerDependencies',
+    'optionalDependencies',
+  ] as const) {
+    const depsObj = manifest[section];
+    if (!depsObj || typeof depsObj !== 'object' || Array.isArray(depsObj)) continue;
+    for (const pkgName of Object.keys(depsObj as Record<string, unknown>)) {
+      declared.add(pkgName);
+    }
+  }
+
+  for (const pkgName of extractMissingPackageSpecifiers(output)) {
+    if (!declared.has(pkgName)) continue;
+    const installedPath = resolve(tempDir, 'node_modules', pkgName);
+    if (!existsSync(installedPath)) {
+      return pkgName;
+    }
+  }
+  return null;
 }
 
 function discoverTestFiles(rootDir: string): {
@@ -354,7 +490,7 @@ export async function verifyCatchingTestInCleanroom(
   let headStderr = '';
   const headTempDir = mkdtempSync(join(tmpdir(), 'tobi-ach-cand-head-'));
   try {
-    copyWorkspaceTree(opts.stageDir, headTempDir);
+    prepareAchWorkspaceCopy(opts.stageDir, headTempDir);
     const candPath = join(headTempDir, spec.relTestPath);
     mkdirSync(dirname(candPath), { recursive: true });
     writeFileSync(candPath, opts.testCode, 'utf8');
@@ -381,7 +517,7 @@ export async function verifyCatchingTestInCleanroom(
   let mutStderr = '';
   const mutTempDir = mkdtempSync(join(tmpdir(), 'tobi-ach-cand-mut-'));
   try {
-    copyWorkspaceTree(opts.stageDir, mutTempDir);
+    prepareAchWorkspaceCopy(opts.stageDir, mutTempDir);
     const targetPath = join(mutTempDir, opts.mutant.file);
     mkdirSync(dirname(targetPath), { recursive: true });
     writeFileSync(targetPath, opts.mutant.mutatedContent, 'utf8');
@@ -503,7 +639,7 @@ export async function runAchPipeline(opts: AchPipelineOptions): Promise<AchResul
     if (runnerSpec.hasTests) {
       const headBaseTemp = mkdtempSync(join(tmpdir(), 'tobi-ach-head-'));
       try {
-        copyWorkspaceTree(opts.stageDir, headBaseTemp);
+        prepareAchWorkspaceCopy(opts.stageDir, headBaseTemp);
         const headRes = await execFn({
           workspaceDir: headBaseTemp,
           command: runnerSpec.command,
@@ -533,21 +669,27 @@ export async function runAchPipeline(opts: AchPipelineOptions): Promise<AchResul
           let harnessErrorDetail: string | undefined;
 
           if (!isHarnessErr && MODULE_LOAD_ERROR_RE.test(combined)) {
-            try {
-              const origRes = await execFn({
-                workspaceDir: opts.stageDir,
-                command: runnerSpec.command,
-                args: runnerSpec.args,
-                timeoutMs,
-                allowUnsandboxed: opts.allowUnsandboxed,
-              });
-              if (!origRes.killed_reason && origRes.exit_code === 0) {
-                isHarnessErr = true;
-                const copyErrPreview = (headRes.stderr || headRes.stdout).trim().slice(0, 320);
-                harnessErrorDetail = `ACH isolated copy failed to load dependency while original stageDir passed (exit_code=0): ${copyErrPreview}`;
+            const uninstalledDeclaredPkg = findUninstalledDeclaredPackage(headBaseTemp, combined);
+            if (uninstalledDeclaredPkg) {
+              isHarnessErr = true;
+              harnessErrorDetail = `Snapshot is missing installed dependency '${uninstalledDeclaredPkg}' declared in package.json (node_modules/${uninstalledDeclaredPkg} not present)`;
+            } else {
+              try {
+                const origRes = await execFn({
+                  workspaceDir: opts.stageDir,
+                  command: runnerSpec.command,
+                  args: runnerSpec.args,
+                  timeoutMs,
+                  allowUnsandboxed: opts.allowUnsandboxed,
+                });
+                if (!origRes.killed_reason && origRes.exit_code === 0) {
+                  isHarnessErr = true;
+                  const copyErrPreview = (headRes.stderr || headRes.stdout).trim().slice(0, 320);
+                  harnessErrorDetail = `ACH isolated copy failed to load dependency while original stageDir passed (exit_code=0): ${copyErrPreview}`;
+                }
+              } catch {
+                // Original stageDir could not execute in Cleanroom either; keep failed status.
               }
-            } catch {
-              // Original stageDir could not execute in Cleanroom either; keep failed status.
             }
           }
 
@@ -572,7 +714,7 @@ export async function runAchPipeline(opts: AchPipelineOptions): Promise<AchResul
       const mutTempDir = mkdtempSync(join(tmpdir(), 'tobi-ach-mut-'));
       const mutStart = Date.now();
       try {
-        copyWorkspaceTree(opts.stageDir, mutTempDir);
+        prepareAchWorkspaceCopy(opts.stageDir, mutTempDir);
         const targetPath = join(mutTempDir, mutant.file);
         mkdirSync(dirname(targetPath), { recursive: true });
         writeFileSync(targetPath, mutant.mutatedContent, 'utf8');
