@@ -153,23 +153,47 @@ function readPackageJsonObject(pkgJsonPath: string): Record<string, unknown> | n
   return null;
 }
 
-/**
- * Materialize local `file:` dependencies declared in `rootDir/package.json` into
- * `rootDir/node_modules/<pkg>` using only files committed inside `rootDir`.
- * Rejects any path traversal or symlink escape outside `rootDir`.
- */
-function materializeLocalFileDependencies(rootDir: string, copyState: CopyTreeState): void {
-  const manifest = readPackageJsonObject(join(rootDir, 'package.json'));
-  if (!manifest) return;
+export interface MaterializeLocalFileDependenciesOptions {
+  overwriteExisting?: boolean;
+}
+
+function pathEntryExists(targetPath: string): boolean {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function materializeLocalFileDependenciesWithState(
+  workspaceDir: string,
+  opts: MaterializeLocalFileDependenciesOptions | undefined,
+  copyState: CopyTreeState,
+): string[] {
+  const manifest = readPackageJsonObject(join(workspaceDir, 'package.json'));
+  if (!manifest) return [];
 
   let realRoot: string;
   try {
-    realRoot = realpathSync(rootDir);
+    realRoot = realpathSync(workspaceDir);
   } catch {
-    return;
+    return [];
   }
 
-  const nodeModulesRoot = resolve(rootDir, 'node_modules');
+  const absRoot = resolve(workspaceDir);
+  const nodeModulesRoot = resolve(workspaceDir, 'node_modules');
+  try {
+    if (pathEntryExists(nodeModulesRoot) && lstatSync(nodeModulesRoot).isSymbolicLink()) {
+      return [];
+    }
+  } catch {
+    return [];
+  }
+
+  const overwriteExisting = opts?.overwriteExisting === true;
+  const materialized: string[] = [];
+
   for (const section of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
     const depsObj = manifest[section];
     if (!depsObj || typeof depsObj !== 'object' || Array.isArray(depsObj)) continue;
@@ -180,13 +204,28 @@ function materializeLocalFileDependencies(rootDir: string, copyState: CopyTreeSt
 
       const destPkgDir = resolve(nodeModulesRoot, pkgName);
       if (!isStrictlyInsideDir(nodeModulesRoot, destPkgDir)) continue;
-      if (existsSync(destPkgDir)) continue;
+
+      const scopeDir = dirname(destPkgDir);
+      if (scopeDir !== nodeModulesRoot) {
+        try {
+          if (pathEntryExists(scopeDir) && lstatSync(scopeDir).isSymbolicLink()) continue;
+        } catch {
+          continue;
+        }
+      }
 
       const rawTarget = rawSpec.slice('file:'.length).trim();
       if (!rawTarget || isAbsolute(rawTarget)) continue;
 
-      const resolvedTarget = resolve(rootDir, rawTarget);
-      if (!isStrictlyInsideDir(resolve(rootDir), resolvedTarget)) continue;
+      const resolvedTarget = resolve(workspaceDir, rawTarget);
+      if (!isStrictlyInsideDir(absRoot, resolvedTarget)) continue;
+      if (
+        resolvedTarget === destPkgDir ||
+        isStrictlyInsideDir(destPkgDir, resolvedTarget) ||
+        isStrictlyInsideDir(resolvedTarget, destPkgDir)
+      ) {
+        continue;
+      }
       if (!existsSync(resolvedTarget)) continue;
 
       try {
@@ -198,14 +237,40 @@ function materializeLocalFileDependencies(rootDir: string, copyState: CopyTreeSt
         continue;
       }
 
+      if (pathEntryExists(destPkgDir)) {
+        if (!overwriteExisting) continue;
+        rmSync(destPkgDir, { recursive: true, force: true });
+      }
+
       copyWorkspaceTree(resolvedTarget, destPkgDir, copyState, true);
+      materialized.push(pkgName);
     }
   }
+
+  return materialized;
+}
+
+/**
+ * Materialize local `file:` dependencies declared in `workspaceDir/package.json` into
+ * `workspaceDir/node_modules/<pkg>` using only files committed inside `workspaceDir`.
+ * Rejects any path traversal or symlink escape outside `workspaceDir`.
+ */
+export function materializeLocalFileDependencies(
+  workspaceDir: string,
+  opts?: MaterializeLocalFileDependenciesOptions,
+): string[] {
+  const copyState: CopyTreeState = {
+    nodeModulesFiles: 0,
+    nodeModulesBytes: 0,
+    nodeModulesTruncated: false,
+    skippedSymlinkInNodeModules: false,
+  };
+  return materializeLocalFileDependenciesWithState(workspaceDir, opts, copyState);
 }
 
 function prepareAchWorkspaceCopy(srcDir: string, destDir: string): CopyTreeState {
   const copyState = copyWorkspaceTree(srcDir, destDir);
-  materializeLocalFileDependencies(destDir, copyState);
+  materializeLocalFileDependenciesWithState(destDir, undefined, copyState);
   return copyState;
 }
 
@@ -521,6 +586,7 @@ export async function verifyCatchingTestInCleanroom(
     const targetPath = join(mutTempDir, opts.mutant.file);
     mkdirSync(dirname(targetPath), { recursive: true });
     writeFileSync(targetPath, opts.mutant.mutatedContent, 'utf8');
+    materializeLocalFileDependencies(mutTempDir, { overwriteExisting: true });
     const candPath = join(mutTempDir, spec.relTestPath);
     mkdirSync(dirname(candPath), { recursive: true });
     writeFileSync(candPath, opts.testCode, 'utf8');
@@ -718,6 +784,7 @@ export async function runAchPipeline(opts: AchPipelineOptions): Promise<AchResul
         const targetPath = join(mutTempDir, mutant.file);
         mkdirSync(dirname(targetPath), { recursive: true });
         writeFileSync(targetPath, mutant.mutatedContent, 'utf8');
+        materializeLocalFileDependencies(mutTempDir, { overwriteExisting: true });
 
         const mutRes = await execFn({
           workspaceDir: mutTempDir,

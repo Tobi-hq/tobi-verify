@@ -4,7 +4,10 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { runAchPipeline } from '../ach/index.js';
+import {
+  materializeLocalFileDependencies,
+  runAchPipeline,
+} from '../ach/index.js';
 import {
   CALIBRATION_EVENT,
   computeBundleRawScore,
@@ -539,6 +542,8 @@ async function materializeGitSnapshot(
       );
     }
 
+    materializeLocalFileDependencies(tmpDir);
+
     return tmpDir;
   } catch (err) {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -958,6 +963,12 @@ export async function runVerification(
       'trace_path',
     ] as const;
 
+    const isStrictlyInsideRel = (rel: string): boolean =>
+      rel !== '' &&
+      rel !== '..' &&
+      !rel.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(rel);
+
     const remapDomainPathToSnapshot = (
       rawPath: string,
       origStageDir: string,
@@ -965,17 +976,47 @@ export async function runVerification(
       snapStageDir: string
     ): string => {
       if (!rawPath || rawPath.trim().length === 0) return rawPath;
-      const resolvedCandidate = path.isAbsolute(rawPath)
-        ? path.resolve(rawPath)
-        : path.resolve(origStageDir, rawPath);
-      const canonCandidate = canonicalizePath(resolvedCandidate);
-      const rel = path.relative(canonOrigStage, canonCandidate);
-      const isStrictlyInside =
-        rel !== '' &&
-        rel !== '..' &&
-        !rel.startsWith(`..${path.sep}`) &&
-        !path.isAbsolute(rel);
-      if (!isStrictlyInside) {
+      const absOrigStage = path.resolve(origStageDir);
+
+      let rel: string | null = null;
+      if (!path.isAbsolute(rawPath)) {
+        const absCandidate = path.resolve(absOrigStage, rawPath);
+        const relLexical = path.relative(absOrigStage, absCandidate);
+        if (isStrictlyInsideRel(relLexical)) {
+          rel = relLexical;
+        }
+      } else {
+        const absCandidate = path.resolve(rawPath);
+        const relFromAbs = path.relative(absOrigStage, absCandidate);
+        if (isStrictlyInsideRel(relFromAbs)) {
+          rel = relFromAbs;
+        } else {
+          const relFromCanon = path.relative(canonOrigStage, absCandidate);
+          if (isStrictlyInsideRel(relFromCanon)) {
+            rel = relFromCanon;
+          } else {
+            // Handle OS root aliases (e.g. /var vs /private/var) on ancestor
+            // directories only, without dereferencing symlinks inside origStageDir.
+            const candDir = path.dirname(absCandidate);
+            const parsedRoot = path.parse(candDir).root;
+            const dirRemainder = candDir.slice(parsedRoot.length);
+            const segments = dirRemainder.split(path.sep).filter(Boolean);
+            let prefix = parsedRoot;
+            for (const seg of segments) {
+              prefix = path.join(prefix, seg);
+              if (canonicalizePath(prefix) === canonOrigStage) {
+                const relFromPrefix = path.relative(prefix, absCandidate);
+                if (isStrictlyInsideRel(relFromPrefix)) {
+                  rel = relFromPrefix;
+                }
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      if (rel === null) {
         return rawPath;
       }
       return path.resolve(snapStageDir, rel);

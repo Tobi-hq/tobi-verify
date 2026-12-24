@@ -337,6 +337,15 @@ const TRIVIAL_STRING_LITERALS = new Set([
   'fail',
 ]);
 
+interface PositionalAssertionSignature {
+  callName: string | null;
+  callShortName: string | null;
+  callArgs: string[] | null;
+  actualSide: string | null;
+  expectedSide: string | null;
+  operatorKind: string | null;
+}
+
 interface AssertionSignature {
   meaningfulCallees: Set<string>;
   meaningfulSymbols: Set<string>;
@@ -344,6 +353,7 @@ interface AssertionSignature {
   allLiterals: Set<string>;
   numericLiterals: Set<string>;
   operatorKind: string | null;
+  positional: PositionalAssertionSignature | null;
   expression: string | null;
 }
 
@@ -427,9 +437,513 @@ function extractLiteralsFromExpression(expr: string): Array<{ key: string; isNum
   return results;
 }
 
+function skipStringLiteral(s: string, start: number): number {
+  const quote = s[start];
+  let i = start + 1;
+  while (i < s.length) {
+    if (s[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (s[i] === quote) {
+      return i + 1;
+    }
+    i++;
+  }
+  return s.length;
+}
+
+function findMatchingDelimiter(s: string, openIdx: number): number {
+  const open = s[openIdx];
+  const close = open === '(' ? ')' : open === '[' ? ']' : open === '{' ? '}' : '';
+  if (!close) return -1;
+
+  let depth = 0;
+  let i = openIdx;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = skipStringLiteral(s, i);
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return ch === close ? i : -1;
+      }
+      if (depth < 0) return -1;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function splitTopLevelArgs(s: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = skipStringLiteral(s, i);
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth > 0) depth--;
+    } else if (ch === ',' && depth === 0) {
+      parts.push(s.slice(start, i).trim());
+      start = i + 1;
+    }
+    i++;
+  }
+  const tail = s.slice(start).trim();
+  if (tail.length > 0 || parts.length === 0) {
+    if (tail.length > 0) parts.push(tail);
+  }
+  return parts;
+}
+
+function stripOuterParens(raw: string): string {
+  let s = raw.trim();
+  while (s.startsWith('(') && findMatchingDelimiter(s, 0) === s.length - 1) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
+function tryNormalizeStandaloneLiteral(s: string): string | null {
+  if (
+    (s.startsWith('"') || s.startsWith("'") || s.startsWith('`')) &&
+    skipStringLiteral(s, 0) === s.length
+  ) {
+    return normalizeLiteralEntry(s).key;
+  }
+  const lower = s.toLowerCase();
+  if (lower === 'true' || lower === 'false') {
+    return `bool:${lower}`;
+  }
+  if (lower === 'null' || lower === 'none' || lower === 'nil' || lower === 'undefined') {
+    return 'null:null';
+  }
+  if (/^[+-]?(?:\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) {
+    const num = Number(s.replace(/_/g, ''));
+    if (Number.isFinite(num)) {
+      return `num:${Object.is(num, -0) ? 0 : num}`;
+    }
+  }
+  return null;
+}
+
+function isLiteralExpr(raw: string): boolean {
+  const s = stripOuterParens(raw.replace(/\s+/g, ' ').trim());
+  return tryNormalizeStandaloneLiteral(s) !== null;
+}
+
+function normalizeExprText(raw: string): string {
+  const s = stripOuterParens(raw.replace(/\s+/g, ' ').trim());
+  const standalone = tryNormalizeStandaloneLiteral(s);
+  if (standalone !== null) {
+    return standalone;
+  }
+
+  const tokens: Array<{ text: string; isWord: boolean }> = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const end = skipStringLiteral(s, i);
+      const norm = normalizeLiteralEntry(s.slice(i, end));
+      const text = norm.key.startsWith('str:') ? JSON.stringify(norm.key.slice(4)) : s.slice(i, end);
+      tokens.push({ text, isWord: false });
+      i = end;
+      continue;
+    }
+    const rest = s.slice(i);
+    const numMatch = rest.match(/^(?:\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?|\.\d+)(?:[eE][+-]?\d+)?/);
+    if (numMatch && (i === 0 || !/[A-Za-z0-9_$]/.test(s[i - 1]))) {
+      const n = Number(numMatch[0].replace(/_/g, ''));
+      tokens.push({ text: Number.isFinite(n) ? String(n) : numMatch[0], isWord: true });
+      i += numMatch[0].length;
+      continue;
+    }
+    const wordMatch = rest.match(/^[A-Za-z_$][A-Za-z0-9_$]*/);
+    if (wordMatch) {
+      let w = wordMatch[0];
+      if (w === 'True') w = 'true';
+      else if (w === 'False') w = 'false';
+      else if (w === 'None') w = 'null';
+      tokens.push({ text: w, isWord: true });
+      i += wordMatch[0].length;
+      continue;
+    }
+    const opMatch = rest.match(/^(?:===|!==|==|!=|<=|>=|&&|\|\||\*\*|\/\/|<<|>>|=>|->)/);
+    if (opMatch) {
+      tokens.push({ text: opMatch[0], isWord: false });
+      i += opMatch[0].length;
+      continue;
+    }
+    tokens.push({ text: ch, isWord: false });
+    i++;
+  }
+
+  let out = '';
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const cur = tokens[idx]!;
+    if (idx > 0) {
+      const prev = tokens[idx - 1]!;
+      const sameSignPair =
+        (prev.text === '-' && cur.text === '-') || (prev.text === '+' && cur.text === '+');
+      if ((prev.isWord && cur.isWord) || sameSignPair) {
+        out += ' ';
+      }
+    }
+    out += cur.text;
+  }
+  return out;
+}
+
+function parseSingleCall(raw: string): {
+  callName: string;
+  callShortName: string;
+  callArgs: string[];
+} | null {
+  let s = stripOuterParens(raw.replace(/\s+/g, ' ').trim());
+  if (s.startsWith('await ')) {
+    s = stripOuterParens(s.slice(6).trim());
+  }
+  const m = s.match(/^([A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*)\s*\(/);
+  if (!m) return null;
+
+  const openIdx = m[0].length - 1;
+  if (findMatchingDelimiter(s, openIdx) !== s.length - 1) {
+    return null;
+  }
+  const callName = m[1].replace(/\s+/g, '');
+  if (!isMeaningfulToken(callName)) {
+    return null;
+  }
+  const callShortName = callName.split('.').pop() ?? callName;
+  const inner = s.slice(openIdx + 1, s.length - 1).trim();
+  const callArgs = inner.length === 0 ? [] : splitTopLevelArgs(inner).map(normalizeExprText);
+  return { callName, callShortName, callArgs };
+}
+
+function flipComparisonOperator(op: string): string {
+  if (op === 'lt') return 'gt';
+  if (op === 'lte') return 'gte';
+  if (op === 'gt') return 'lt';
+  if (op === 'gte') return 'lte';
+  return op;
+}
+
+function isWordBoundaryChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9_$]/.test(ch);
+}
+
+function findTopLevelComparison(raw: string): { lhs: string; op: string; rhs: string } | null {
+  const s = stripOuterParens(raw.replace(/\s+/g, ' ').trim());
+  const matches: Array<{ start: number; end: number; op: string }> = [];
+  let depth = 0;
+  let i = 0;
+
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = skipStringLiteral(s, i);
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+      i++;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth > 0) depth--;
+      i++;
+      continue;
+    }
+    if (depth !== 0) {
+      i++;
+      continue;
+    }
+
+    const rest = s.slice(i);
+    if (rest.startsWith('&&') || rest.startsWith('||')) {
+      return null;
+    }
+    if (!isWordBoundaryChar(s[i - 1])) {
+      const logicWord = rest.match(/^(?:and|or)(?![A-Za-z0-9_$])/);
+      if (logicWord) {
+        return null;
+      }
+      const wordOp = rest.match(/^(?:(is\s+not)|(not\s+in)|(is)|(in))(?![A-Za-z0-9_$])/);
+      if (wordOp) {
+        const op = wordOp[1] ? 'is_not' : wordOp[2] ? 'not_in' : wordOp[3] ? 'is' : 'in';
+        matches.push({ start: i, end: i + wordOp[0].length, op });
+        i += wordOp[0].length;
+        continue;
+      }
+    }
+
+    const sym3 = rest.slice(0, 3);
+    if (sym3 === '===' || sym3 === '!==') {
+      matches.push({ start: i, end: i + 3, op: sym3 === '===' ? 'eq' : 'neq' });
+      i += 3;
+      continue;
+    }
+    const sym2 = rest.slice(0, 2);
+    if (sym2 === '==' || sym2 === '!=' || sym2 === '<=' || sym2 === '>=') {
+      const op = sym2 === '==' ? 'eq' : sym2 === '!=' ? 'neq' : sym2 === '<=' ? 'lte' : 'gte';
+      matches.push({ start: i, end: i + 2, op });
+      i += 2;
+      continue;
+    }
+    if ((ch === '<' || ch === '>') && s[i + 1] !== '=' && s[i + 1] !== ch && s[i - 1] !== '-') {
+      if (ch === '>' && s[i - 1] === '=') {
+        i++;
+        continue;
+      }
+      matches.push({ start: i, end: i + 1, op: ch === '<' ? 'lt' : 'gt' });
+      i++;
+      continue;
+    }
+    i++;
+  }
+
+  if (matches.length !== 1) return null;
+  const m = matches[0]!;
+  const lhs = s.slice(0, m.start).trim();
+  const rhs = s.slice(m.end).trim();
+  if (!lhs || !rhs) return null;
+  return { lhs, op: m.op, rhs };
+}
+
+function mapExpectMatcherOperator(method: string, hasNot: boolean): string | null {
+  if (method === 'toBe' || method === 'toEqual' || method === 'toStrictEqual') {
+    return hasNot ? 'neq' : 'eq';
+  }
+  if (method === 'toBeLessThan') return hasNot ? 'gte' : 'lt';
+  if (method === 'toBeLessThanOrEqual') return hasNot ? 'gt' : 'lte';
+  if (method === 'toBeGreaterThan') return hasNot ? 'lte' : 'gt';
+  if (method === 'toBeGreaterThanOrEqual') return hasNot ? 'lt' : 'gte';
+  if (method === 'toBeCloseTo') return hasNot ? null : 'approx';
+  return null;
+}
+
+function extractComparisonFromAssertion(
+  expr: string,
+): { lhs: string; op: string; rhs: string } | null {
+  const s = expr.replace(/\s+/g, ' ').trim();
+  if (!s) return null;
+
+  // Python statement: `assert <cond>[, <msg>]`
+  if (/^assert\s+/.test(s)) {
+    const rest = s.replace(/^assert\s+/, '').trim();
+    const parts = splitTopLevelArgs(rest);
+    return parts.length > 0 ? findTopLevelComparison(parts[0]!) : null;
+  }
+
+  // Jest / Vitest chain: `expect(actual)[.not].toBe(expected)`
+  if (/^expect\s*\(/.test(s)) {
+    const open1 = s.indexOf('(');
+    const close1 = findMatchingDelimiter(s, open1);
+    if (close1 !== -1) {
+      const actual = s.slice(open1 + 1, close1).trim();
+      const tail = s.slice(close1 + 1).trim();
+      const matcherMatch = tail.match(/^(?:(\.\s*not)\s*)?\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/);
+      if (matcherMatch) {
+        const open2 = matcherMatch[0].length - 1;
+        if (findMatchingDelimiter(tail, open2) === tail.length - 1) {
+          const op = mapExpectMatcherOperator(matcherMatch[2]!, Boolean(matcherMatch[1]));
+          const matcherArgs = splitTopLevelArgs(tail.slice(open2 + 1, tail.length - 1));
+          if (op && matcherArgs.length >= 1) {
+            return { lhs: actual, op, rhs: matcherArgs[0]! };
+          }
+        }
+      }
+    }
+  }
+
+  // Function-call assertion: `callee(args...)`
+  const callMatch = s.match(/^([A-Za-z_$][A-Za-z0-9_$]*(?:\s*\.\s*[A-Za-z_$][A-Za-z0-9_$]*)*)\s*\(/);
+  if (!callMatch) return null;
+  const openIdx = callMatch[0].length - 1;
+  if (findMatchingDelimiter(s, openIdx) !== s.length - 1) return null;
+
+  const callee = callMatch[1]!.replace(/\s+/g, '');
+  const method = callee.split('.').pop() ?? callee;
+  const args = splitTopLevelArgs(s.slice(openIdx + 1, s.length - 1));
+
+  if (['assert', 'assert.ok', 'assert.strict', 'assert.strict.ok'].includes(callee)) {
+    return args.length >= 1 ? findTopLevelComparison(args[0]!) : null;
+  }
+
+  // Go testify: `assert.Equal(t, expected, actual)` / `require.Equal(t, expected, actual)`
+  if (callee.startsWith('assert.') || callee.startsWith('require.')) {
+    if (method === 'True' && args.length >= 2) {
+      return findTopLevelComparison(args[1]!);
+    }
+    if (['Equal', 'EqualValues', 'Exactly', 'JSONEq'].includes(method) && args.length >= 3) {
+      return { lhs: args[2]!, op: 'eq', rhs: args[1]! };
+    }
+    if (method === 'NotEqual' && args.length >= 3) {
+      return { lhs: args[2]!, op: 'neq', rhs: args[1]! };
+    }
+  }
+
+  // Strip Python keyword args (`kw=val`) when taking positional `(actual, expected)` pairs
+  const posArgs = args.filter((arg) => !/^[A-Za-z_][A-Za-z0-9_]*\s*=(?!=)/.test(arg));
+  if (posArgs.length < 2) return null;
+
+  if (
+    [
+      'strictEqual',
+      'deepStrictEqual',
+      'deepEqual',
+      'equal',
+      'assertEqual',
+      'assertDictEqual',
+      'assertListEqual',
+      'assertSetEqual',
+      'assertTupleEqual',
+      'assertSequenceEqual',
+      'assert_array_equal',
+    ].includes(method)
+  ) {
+    return { lhs: posArgs[0]!, op: 'eq', rhs: posArgs[1]! };
+  }
+  if (['notStrictEqual', 'notDeepStrictEqual', 'notDeepEqual', 'notEqual', 'assertNotEqual'].includes(method)) {
+    return { lhs: posArgs[0]!, op: 'neq', rhs: posArgs[1]! };
+  }
+  if (['isclose', 'assert_allclose'].includes(method)) {
+    return { lhs: posArgs[0]!, op: 'approx', rhs: posArgs[1]! };
+  }
+  if (method === 'assertLess') return { lhs: posArgs[0]!, op: 'lt', rhs: posArgs[1]! };
+  if (method === 'assertLessEqual') return { lhs: posArgs[0]!, op: 'lte', rhs: posArgs[1]! };
+  if (method === 'assertGreater') return { lhs: posArgs[0]!, op: 'gt', rhs: posArgs[1]! };
+  if (method === 'assertGreaterEqual') return { lhs: posArgs[0]!, op: 'gte', rhs: posArgs[1]! };
+
+  return null;
+}
+
+const SWAPPABLE_CMP_OPS = new Set(['eq', 'neq', 'approx', 'lt', 'lte', 'gt', 'gte']);
+const SYMMETRIC_CMP_OPS = new Set(['eq', 'neq', 'approx', 'is', 'is_not']);
+
+function buildPositionalAssertionSignature(
+  expression: string | null,
+): PositionalAssertionSignature | null {
+  if (!expression) return null;
+  const cmp = extractComparisonFromAssertion(expression);
+  if (!cmp) return null;
+
+  const lhsCall = parseSingleCall(cmp.lhs);
+  const rhsCall = parseSingleCall(cmp.rhs);
+  const swappable = SWAPPABLE_CMP_OPS.has(cmp.op);
+  const symmetric = SYMMETRIC_CMP_OPS.has(cmp.op);
+
+  let actual = cmp.lhs;
+  let expected = cmp.rhs;
+  let op = cmp.op;
+  let chosenCall = lhsCall;
+
+  if (lhsCall && !rhsCall) {
+    actual = cmp.lhs;
+    expected = cmp.rhs;
+    chosenCall = lhsCall;
+  } else if (rhsCall && !lhsCall && swappable) {
+    actual = cmp.rhs;
+    expected = cmp.lhs;
+    op = flipComparisonOperator(cmp.op);
+    chosenCall = rhsCall;
+  } else if (lhsCall && rhsCall) {
+    if (symmetric && normalizeExprText(cmp.rhs) < normalizeExprText(cmp.lhs)) {
+      actual = cmp.rhs;
+      expected = cmp.lhs;
+      chosenCall = rhsCall;
+    }
+  } else if (isLiteralExpr(cmp.lhs) && !isLiteralExpr(cmp.rhs) && swappable) {
+    actual = cmp.rhs;
+    expected = cmp.lhs;
+    op = flipComparisonOperator(cmp.op);
+    chosenCall = null;
+  }
+
+  return {
+    callName: chosenCall?.callName ?? null,
+    callShortName: chosenCall?.callShortName ?? null,
+    callArgs: chosenCall?.callArgs ?? null,
+    actualSide: normalizeExprText(actual),
+    expectedSide: normalizeExprText(expected),
+    operatorKind: op,
+  };
+}
+
+function isUnqualifiedOrSelfCall(name: string | null): boolean {
+  if (!name) return false;
+  return !name.includes('.') || name.startsWith('self.') || name.startsWith('this.');
+}
+
+function areCallNamesCompatible(a: PositionalAssertionSignature, b: PositionalAssertionSignature): boolean {
+  if (!a.callName || !b.callName) return false;
+  if (a.callName === b.callName) return true;
+  if (
+    a.callShortName &&
+    a.callShortName === b.callShortName &&
+    (isUnqualifiedOrSelfCall(a.callName) || isUnqualifiedOrSelfCall(b.callName))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function arePositionalSignaturesEquivalent(
+  rem: PositionalAssertionSignature,
+  cand: PositionalAssertionSignature,
+): boolean {
+  if ((rem.operatorKind ?? null) !== (cand.operatorKind ?? null)) {
+    return false;
+  }
+
+  if (rem.callArgs !== null || cand.callArgs !== null) {
+    if (rem.callArgs === null || cand.callArgs === null) {
+      return false;
+    }
+    if (!areCallNamesCompatible(rem, cand)) {
+      return false;
+    }
+    if (rem.callArgs.length !== cand.callArgs.length) {
+      return false;
+    }
+    for (let i = 0; i < rem.callArgs.length; i++) {
+      if (rem.callArgs[i] !== cand.callArgs[i]) {
+        return false;
+      }
+    }
+    return (rem.expectedSide ?? null) === (cand.expectedSide ?? null);
+  }
+
+  if (rem.operatorKind && SYMMETRIC_CMP_OPS.has(rem.operatorKind)) {
+    return (
+      (rem.actualSide === cand.actualSide && rem.expectedSide === cand.expectedSide) ||
+      (rem.actualSide === cand.expectedSide && rem.expectedSide === cand.actualSide)
+    );
+  }
+  return rem.actualSide === cand.actualSide && rem.expectedSide === cand.expectedSide;
+}
+
 function extractAssertionOperatorKind(a: AssertionInfo, normalizedExpr: string | null): string | null {
   const kind = a.kind ?? '';
   const method = kind.split('.').pop() ?? kind;
+  const isExpectNegated = /\.not(?:\.|$)/.test(kind);
 
   if (kind === 'std_if_check') {
     if (!normalizedExpr) return 'std_if_other';
@@ -460,7 +974,7 @@ function extractAssertionOperatorKind(a: AssertionInfo, normalizedExpr: string |
       'assert_array_equal',
     ].includes(method)
   ) {
-    return 'eq';
+    return isExpectNegated ? 'neq' : 'eq';
   }
 
   if (
@@ -475,8 +989,16 @@ function extractAssertionOperatorKind(a: AssertionInfo, normalizedExpr: string |
     return 'approx';
   }
 
-  if (method === 'toBeLessThan') return 'lt';
-  if (method === 'toBeGreaterThan') return 'gt';
+  if (method === 'toBeLessThan' || method === 'assertLess') return isExpectNegated ? 'gte' : 'lt';
+  if (method === 'toBeLessThanOrEqual' || method === 'assertLessEqual') {
+    return isExpectNegated ? 'gt' : 'lte';
+  }
+  if (method === 'toBeGreaterThan' || method === 'assertGreater') {
+    return isExpectNegated ? 'lte' : 'gt';
+  }
+  if (method === 'toBeGreaterThanOrEqual' || method === 'assertGreaterEqual') {
+    return isExpectNegated ? 'lt' : 'gte';
+  }
   if (method === 'assertIn') return 'in';
 
   if (normalizedExpr && (kind === 'assert' || method === 'ok')) {
@@ -551,13 +1073,17 @@ function buildAssertionSignature(a: AssertionInfo, fileAst: FileAstAnalysis): As
     }
   }
 
+  const positional = buildPositionalAssertionSignature(expression);
+  const operatorKind = positional?.operatorKind ?? extractAssertionOperatorKind(a, expression);
+
   return {
     meaningfulCallees,
     meaningfulSymbols,
     nonTrivialLiterals,
     allLiterals,
     numericLiterals,
-    operatorKind: extractAssertionOperatorKind(a, expression),
+    operatorKind,
+    positional,
     expression,
   };
 }
@@ -596,11 +1122,12 @@ function scoreAssertionMigrationMatch(rem: AssertionSignature, cand: AssertionSi
     return 0;
   }
 
-  // Require compatible comparison/assertion operator and exact preservation of test-case constants.
-  if (rem.operatorKind && cand.operatorKind && rem.operatorKind !== cand.operatorKind) {
+  // Require compatible comparison/assertion operator.
+  if ((rem.operatorKind ?? null) !== (cand.operatorKind ?? null)) {
     return 0;
   }
 
+  // Fast pre-filter using unordered literal multisets (never a substitute for positional matching).
   for (const lit of rem.allLiterals) {
     if (!cand.allLiterals.has(lit)) {
       return 0;
@@ -609,6 +1136,16 @@ function scoreAssertionMigrationMatch(rem: AssertionSignature, cand: AssertionSi
 
   for (const numLit of cand.numericLiterals) {
     if (!rem.numericLiterals.has(numLit)) {
+      return 0;
+    }
+  }
+
+  // Positional equivalence: require exact ordered callArgs, expectedSide, and operator orientation.
+  if (rem.positional || cand.positional) {
+    if (!rem.positional || !cand.positional) {
+      return 0;
+    }
+    if (!arePositionalSignaturesEquivalent(rem.positional, cand.positional)) {
       return 0;
     }
   }
