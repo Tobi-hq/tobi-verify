@@ -1,0 +1,35 @@
+{
+  "name": "tobi-verify",
+  "version": "2.0.0",
+  "description": "Anti-tampering verification & proof-carrying evidence engine",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "tobi-verify": "./dist/cli/main.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/**/*.test.ts",
+    "test:m1": "node --test tests/m1/**/*.test.ts",
+    "test:m2": "node --test tests/m2/**/*.test.ts",
+    "test:m3": "node --test tests/m3/**/*.test.ts",
+    "test:audit": "node --test tests/audit/**/*.test.ts"
+  },
+  "dependencies": {
+    "typescript": "5.9.3"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.43"
+  }
+}
