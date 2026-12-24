@@ -135,12 +135,58 @@ export function deduplicateResolutionRecords(
 }
 
 function recordsToSamples(records: HumanResolutionRecord[]): SamplePoint[] {
-  return records
-    .filter((r) => Number.isFinite(r.raw_score))
-    .map((r) => ({
-      x: clamp01(r.raw_score),
-      y: outcomeToBinaryLabel(r.outcome),
-    }));
+  const samples: SamplePoint[] = [];
+  for (const r of records) {
+    if (typeof r.raw_score === 'number' && Number.isFinite(r.raw_score)) {
+      samples.push({
+        x: clamp01(r.raw_score),
+        y: outcomeToBinaryLabel(r.outcome),
+      });
+    }
+  }
+  return samples;
+}
+
+export function isExperimentalThresholds(
+  minSamples: number = MIN_CALIBRATION_SAMPLES,
+  maxEce: number = MAX_CALIBRATION_ECE,
+): boolean {
+  return (
+    !Number.isFinite(minSamples) ||
+    minSamples < MIN_CALIBRATION_SAMPLES ||
+    !Number.isFinite(maxEce) ||
+    maxEce > MAX_CALIBRATION_ECE
+  );
+}
+
+export function isProductionCalibrationEligible(
+  model: CalibrationModel | null | undefined,
+): boolean {
+  if (!model || !model.unlocked || model.experimental === true) {
+    return false;
+  }
+  const effectiveSamples = model.unique_bundles_count ?? model.sample_count;
+  if (
+    typeof effectiveSamples !== 'number' ||
+    !Number.isFinite(effectiveSamples) ||
+    effectiveSamples < MIN_CALIBRATION_SAMPLES
+  ) {
+    return false;
+  }
+  if (
+    typeof model.ece !== 'number' ||
+    !Number.isFinite(model.ece) ||
+    model.ece >= MAX_CALIBRATION_ECE
+  ) {
+    return false;
+  }
+  if (
+    model.min_samples_required < MIN_CALIBRATION_SAMPLES ||
+    model.max_ece_allowed > MAX_CALIBRATION_ECE
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -442,12 +488,14 @@ function buildModelForMethod(
 ): CalibrationModel {
   const trainedAt = new Date().toISOString();
   const uniqueBundlesCount = samples.length;
+  const experimental = isExperimentalThresholds(minSamples, maxEce);
 
   if (uniqueBundlesCount < minSamples) {
     return {
       schema_version: 2,
       method,
       unlocked: false,
+      experimental,
       sample_count: uniqueBundlesCount,
       unique_bundles_count: uniqueBundlesCount,
       min_samples_required: minSamples,
@@ -471,6 +519,7 @@ function buildModelForMethod(
     schema_version: 2,
     method,
     unlocked,
+    experimental,
     sample_count: uniqueBundlesCount,
     unique_bundles_count: uniqueBundlesCount,
     min_samples_required: minSamples,
@@ -541,23 +590,26 @@ export function fitCalibrationModel(
 }
 
 /**
- * Predicts a calibrated probability from a raw score ONLY when `model.unlocked === true`.
- * Returns `null` whenever calibration is locked (`< 200` samples or `ECE >= 0.05`).
+ * Predicts a calibrated probability from a raw score ONLY when the model meets hard
+ * production calibration eligibility (`unlocked === true`, `experimental !== true`,
+ * `unique_bundles_count >= 200`, `ECE < 0.05`).
+ * Returns `null` whenever calibration is locked, experimental, or fails production gates.
  */
 export function predictCalibratedProbability(
   model: CalibrationModel | null | undefined,
   rawScore: number,
 ): number | null {
-  if (!model || !model.unlocked) {
+  if (!isProductionCalibrationEligible(model) || !Number.isFinite(rawScore)) {
     return null;
   }
 
-  if (model.method === 'isotonic' && model.isotonic_points) {
-    return Number(predictIsotonic(model.isotonic_points, rawScore).toFixed(6));
+  const activeModel = model!;
+  if (activeModel.method === 'isotonic' && activeModel.isotonic_points) {
+    return Number(predictIsotonic(activeModel.isotonic_points, rawScore).toFixed(6));
   }
 
-  if (model.method === 'platt' && model.platt_params) {
-    return Number(predictPlatt(model.platt_params, rawScore).toFixed(6));
+  if (activeModel.method === 'platt' && activeModel.platt_params) {
+    return Number(predictPlatt(activeModel.platt_params, rawScore).toFixed(6));
   }
 
   return null;

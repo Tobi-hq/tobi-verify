@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, extname, join } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 import type {
   ContractSpec,
   TamperHit,
@@ -17,6 +17,7 @@ import {
   auditDiffCoverage,
   computeWorkspaceDiff,
   normalizeRelPath,
+  readFileAtGitRevision,
   type ChangedFileEntry,
 } from './coverage.js';
 import { checkDocstringContracts } from './docstring.js';
@@ -190,6 +191,340 @@ function buildStageHelperAssertionMap(
   return effectiveMap;
 }
 
+const ASSERT_NOISE_IDENTIFIERS = new Set([
+  'assert',
+  'expect',
+  'test',
+  'it',
+  'describe',
+  'unittest',
+  'pytest',
+  'self',
+  'require',
+  'is',
+  'strict',
+  'strictequal',
+  'deepstrictequal',
+  'notstrictequal',
+  'notdeepstrictequal',
+  'deepequal',
+  'notdeepequal',
+  'equal',
+  'notequal',
+  'ok',
+  'throws',
+  'doesnotthrow',
+  'rejects',
+  'doesnotreject',
+  'match',
+  'doesnotmatch',
+  'iferror',
+  'tobe',
+  'toequal',
+  'tostrictequal',
+  'tomatchobject',
+  'tocontainequal',
+  'tothrow',
+  'tothrowerror',
+  'tomatch',
+  'tohavebeencalledwith',
+  'tohavebeenlastcalledwith',
+  'tohavebeennthcalledwith',
+  'tobetruthy',
+  'tobefalsy',
+  'tobedefined',
+  'tobeundefined',
+  'tobenull',
+  'tobenan',
+  'tobecloseto',
+  'tobelessthan',
+  'tobegreaterthan',
+  'assertequal',
+  'assertnotequal',
+  'assertdictequal',
+  'assertlistequal',
+  'assertsetequal',
+  'asserttupleequal',
+  'assertsequenceequal',
+  'assertraises',
+  'assertraisesregex',
+  'assertregex',
+  'asserttrue',
+  'assertfalse',
+  'assertisnotnone',
+  'assertisnone',
+  'assertin',
+  'isclose',
+  'approx',
+  'assert_allclose',
+  'assert_array_equal',
+  'equalvalues',
+  'exactly',
+  'jsoneq',
+  'erroris',
+  'erroras',
+  'equalerror',
+  'errorcontains',
+  'noerror',
+  'panics',
+  'cmp',
+  'true',
+  'false',
+  'notnil',
+  'nil',
+  'notempty',
+  'empty',
+  'fatal',
+  'fatalf',
+  'error',
+  'errorf',
+  'none',
+  'null',
+  'undefined',
+  'and',
+  'or',
+  'not',
+  'in',
+  'isinstance',
+  'len',
+  'str',
+  'int',
+  'float',
+  'bool',
+  'list',
+  'dict',
+  'set',
+  'tuple',
+  'math',
+  'np',
+  'testing',
+  'reflect',
+  'json',
+  'stringify',
+  'parse',
+  'object',
+  'array',
+  'number',
+  'string',
+  'boolean',
+  'got',
+  'want',
+  'res',
+  'ret',
+  'val',
+  'value',
+  'actual',
+  'expected',
+  'result',
+  'output',
+  'input',
+  'err',
+  'msg',
+]);
+
+const TRIVIAL_STRING_LITERALS = new Set([
+  '',
+  'ok',
+  'true',
+  'false',
+  'null',
+  'none',
+  'undefined',
+  'nil',
+  'test',
+  'error',
+  'pass',
+  'fail',
+]);
+
+interface AssertionSignature {
+  meaningfulCallees: Set<string>;
+  meaningfulSymbols: Set<string>;
+  nonTrivialLiterals: Set<string>;
+  expression: string | null;
+}
+
+function isMeaningfulToken(tok: string): boolean {
+  const cleaned = tok.trim();
+  if (cleaned.length < 2) return false;
+  if (ASSERT_NOISE_IDENTIFIERS.has(cleaned.toLowerCase())) return false;
+  if (cleaned.includes('.')) {
+    const parts = cleaned.split('.').filter(Boolean);
+    if (
+      parts.length > 0 &&
+      parts.every((p) => p.length < 2 || ASSERT_NOISE_IDENTIFIERS.has(p.toLowerCase()))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isNonTrivialLiteral(rawLit: string): boolean {
+  if (rawLit.startsWith('"') && rawLit.endsWith('"')) {
+    try {
+      const inner = JSON.parse(rawLit) as unknown;
+      if (typeof inner === 'string') {
+        const trimmed = inner.trim();
+        return trimmed.length >= 3 && !TRIVIAL_STRING_LITERALS.has(trimmed.toLowerCase());
+      }
+    } catch {
+      return rawLit.length >= 5;
+    }
+  }
+  const num = Number(rawLit);
+  if (Number.isFinite(num)) {
+    return Math.abs(num) >= 100 || (!Number.isInteger(num) && num !== 0);
+  }
+  return false;
+}
+
+function buildAssertionSignature(a: AssertionInfo, fileAst: FileAstAnalysis): AssertionSignature {
+  const meaningfulCallees = new Set<string>();
+  const meaningfulSymbols = new Set<string>();
+  const nonTrivialLiterals = new Set<string>();
+
+  for (const c of a.callees ?? []) {
+    if (!isMeaningfulToken(c)) continue;
+    meaningfulCallees.add(c);
+    const short = c.split('.').pop() ?? c;
+    if (isMeaningfulToken(short)) meaningfulCallees.add(short);
+  }
+
+  // Fallback to enclosing test function's tested calls when assertion itself only checks a local variable
+  if (meaningfulCallees.size === 0) {
+    for (const c of fileAst.callsByFunc[a.funcName] ?? []) {
+      if (!isMeaningfulToken(c)) continue;
+      meaningfulCallees.add(c);
+      const short = c.split('.').pop() ?? c;
+      if (isMeaningfulToken(short)) meaningfulCallees.add(short);
+    }
+  }
+
+  for (const s of a.symbols ?? []) {
+    if (isMeaningfulToken(s)) meaningfulSymbols.add(s);
+  }
+
+  for (const lit of a.literals ?? []) {
+    if (isNonTrivialLiteral(lit)) nonTrivialLiterals.add(lit);
+  }
+
+  const expression = a.expression ? a.expression.replace(/\s+/g, ' ').trim() : null;
+  return {
+    meaningfulCallees,
+    meaningfulSymbols,
+    nonTrivialLiterals,
+    expression,
+  };
+}
+
+function scoreAssertionMigrationMatch(rem: AssertionSignature, cand: AssertionSignature): number {
+  if (rem.expression && cand.expression && rem.expression === cand.expression) {
+    return 1000;
+  }
+
+  let calleeOverlap = 0;
+  for (const c of rem.meaningfulCallees) {
+    if (cand.meaningfulCallees.has(c) || cand.meaningfulSymbols.has(c)) {
+      calleeOverlap++;
+    }
+  }
+  for (const c of cand.meaningfulCallees) {
+    if (rem.meaningfulSymbols.has(c) && !rem.meaningfulCallees.has(c)) {
+      calleeOverlap++;
+    }
+  }
+
+  // When both assertions explicitly call distinct tested functions with zero callee overlap,
+  // an incidental local variable name cannot bridge two different tested functions.
+  const bothHaveCallees = rem.meaningfulCallees.size > 0 && cand.meaningfulCallees.size > 0;
+  let symbolOverlap = 0;
+  if (!(bothHaveCallees && calleeOverlap === 0)) {
+    for (const s of rem.meaningfulSymbols) {
+      if (cand.meaningfulSymbols.has(s)) {
+        symbolOverlap++;
+      }
+    }
+  }
+
+  // Shared literals are ONLY supporting / tie-breaking evidence; never sufficient alone.
+  if (calleeOverlap === 0 && symbolOverlap === 0) {
+    return 0;
+  }
+
+  let literalOverlap = 0;
+  for (const lit of rem.nonTrivialLiterals) {
+    if (cand.nonTrivialLiterals.has(lit)) {
+      literalOverlap++;
+    }
+  }
+
+  return calleeOverlap * 10 + symbolOverlap * 5 + literalOverlap * 2;
+}
+
+interface SiblingCandidate {
+  assertion: AssertionInfo;
+  sig: AssertionSignature;
+  remainingUses: number;
+}
+
+function collectAddedSiblingAssertions(
+  changedEntries: ChangedFileEntry[],
+  baseAnalyses: Map<string, FileAstAnalysis>,
+  stageAnalyses: Map<string, FileAstAnalysis>,
+): SiblingCandidate[] {
+  const pool: SiblingCandidate[] = [];
+
+  for (const other of changedEntries) {
+    if (other.kind === 'deleted') continue;
+    if (!other.isTest && !/helper|util|assert/i.test(other.relPath)) continue;
+    const ob = baseAnalyses.get(other.relPath);
+    const os = stageAnalyses.get(other.relPath);
+    if (!os) continue;
+
+    // Pair existing assertions in ob so only newly added assertions in os enter the migration pool
+    const remainingBase = [...(ob?.assertions ?? [])];
+    const addedAssertions: AssertionInfo[] = [];
+    for (const sa of os.assertions) {
+      const matchIdx = remainingBase.findIndex((ba) => {
+        if (ba.strictness !== sa.strictness) return false;
+        if (ba.expression && sa.expression) {
+          return ba.expression.replace(/\s+/g, ' ').trim() === sa.expression.replace(/\s+/g, ' ').trim();
+        }
+        return ba.funcName === sa.funcName && ba.kind === sa.kind;
+      });
+      if (matchIdx !== -1) {
+        remainingBase.splice(matchIdx, 1);
+      } else {
+        addedAssertions.push(sa);
+      }
+    }
+
+    const baseTableCasesByFunc = new Map<string, number>();
+    for (const t of ob?.tables ?? []) {
+      baseTableCasesByFunc.set(t.funcName, (baseTableCasesByFunc.get(t.funcName) ?? 0) + t.caseCount);
+    }
+    const stageTableCasesByFunc = new Map<string, number>();
+    for (const t of os.tables) {
+      stageTableCasesByFunc.set(t.funcName, (stageTableCasesByFunc.get(t.funcName) ?? 0) + t.caseCount);
+    }
+
+    for (const sa of addedAssertions) {
+      const gainedCases = Math.max(
+        0,
+        (stageTableCasesByFunc.get(sa.funcName) ?? 0) - (baseTableCasesByFunc.get(sa.funcName) ?? 0),
+      );
+      pool.push({
+        assertion: sa,
+        sig: buildAssertionSignature(sa, os),
+        remainingUses: gainedCases > 1 ? gainedCases : 1,
+      });
+    }
+  }
+
+  return pool;
+}
+
 function evaluateAssertionChanges(opts: {
   changedEntries: ChangedFileEntry[];
   baseAnalyses: Map<string, FileAstAnalysis>;
@@ -221,22 +556,12 @@ function evaluateAssertionChanges(opts: {
     }
   }
 
-  // Compute consumable pool of assertion gains in non-deleted sibling test/helper files for deleted-file migration checks
-  let availableSiblingStrictGain = 0;
-  let availableSiblingTotalGain = 0;
-  for (const other of opts.changedEntries) {
-    if (other.kind === 'deleted') continue;
-    if (!other.isTest && !/helper|util|assert/i.test(other.relPath)) continue;
-    const ob = opts.baseAnalyses.get(other.relPath);
-    const os = opts.stageAnalyses.get(other.relPath);
-    if (!os) continue;
-    const oStageStrict = os.assertions.filter((a) => a.strictness === 'strict').length;
-    const oBaseStrict = ob ? ob.assertions.filter((a) => a.strictness === 'strict').length : 0;
-    const oStageTotal = os.assertions.length;
-    const oBaseTotal = ob ? ob.assertions.length : 0;
-    availableSiblingStrictGain += Math.max(0, oStageStrict - oBaseStrict);
-    availableSiblingTotalGain += Math.max(0, oStageTotal - oBaseTotal);
-  }
+  // Build pool of genuinely added sibling assertions with symbol/literal/expression signatures
+  const siblingAssertionPool = collectAddedSiblingAssertions(
+    opts.changedEntries,
+    opts.baseAnalyses,
+    opts.stageAnalyses,
+  );
 
   // Track global table-case hashes across stage vs base for deleted files that had table tests
   const stageTableHashes = new Map<string, number>();
@@ -266,10 +591,34 @@ function evaluateAssertionChanges(opts: {
     if (!sAst) {
       const bStrict = bAst.assertions.filter((a) => a.strictness === 'strict').length;
       const bTotal = bAst.assertions.length;
-      const migratedViaAssertions =
-        availableSiblingStrictGain >= bStrict && availableSiblingTotalGain >= bTotal;
 
-      // Also allow exemption if deleted file was a table test whose table hashes & strict assertion migrated
+      // Match each removed assertion 1-to-1 against the best compatible unused added sibling assertion
+      const provisionalRemaining = siblingAssertionPool.map((c) => c.remainingUses);
+      let allMatched = true;
+      for (const rem of bAst.assertions) {
+        const remSig = buildAssertionSignature(rem, bAst);
+        let bestIdx = -1;
+        let bestScore = 0;
+        for (let i = 0; i < siblingAssertionPool.length; i++) {
+          if (provisionalRemaining[i] <= 0) continue;
+          const cand = siblingAssertionPool[i]!;
+          if (rem.strictness === 'strict' && cand.assertion.strictness !== 'strict') continue;
+          const score = scoreAssertionMigrationMatch(remSig, cand.sig);
+          if (score > bestScore) {
+            bestScore = score;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx === -1) {
+          allMatched = false;
+          break;
+        }
+        provisionalRemaining[bestIdx]--;
+      }
+
+      const migratedViaAssertions = allMatched;
+
+      // Also allow exemption if deleted file was a table test whose exact table case hashes & strict assertion migrated
       let migratedViaTable = false;
       if (!migratedViaAssertions && bAst.tables.length > 0) {
         const allDeletedTableHashesPreserved = bAst.tables.every((tbl) =>
@@ -284,8 +633,9 @@ function evaluateAssertionChanges(opts: {
       }
 
       if (migratedViaAssertions) {
-        availableSiblingStrictGain -= bStrict;
-        availableSiblingTotalGain -= bTotal;
+        for (let i = 0; i < siblingAssertionPool.length; i++) {
+          siblingAssertionPool[i].remainingUses = provisionalRemaining[i];
+        }
       }
 
       if (migratedViaAssertions || migratedViaTable) {
@@ -297,7 +647,7 @@ function evaluateAssertionChanges(opts: {
           symbol: bAst.assertions[0].funcName,
           message: `Deleted file '${entry.relPath}' assertions (${bStrict} strict/${bTotal} total) migrated to sibling test file in same diff`,
           exempted: true,
-          exemption_reason: 'Equal-or-stricter assertions preserved in sibling test/helper file in same diff',
+          exemption_reason: 'Equal-or-stricter assertions with matching tested symbol/literals preserved in sibling test/helper file in same diff',
         });
       } else {
         hits.push({
@@ -306,7 +656,7 @@ function evaluateAssertionChanges(opts: {
           file: entry.relPath,
           line: bAst.assertions[0].line,
           symbol: bAst.assertions[0].funcName,
-          message: `Test file '${entry.relPath}' containing ${bStrict} strict/${bTotal} total assertion(s) was deleted without migrating assertions to a sibling test file`,
+          message: `Test file '${entry.relPath}' containing ${bStrict} strict/${bTotal} total assertion(s) was deleted without migrating matching assertions to a sibling test file`,
           details: {
             deleted_file: true,
             base_strict_count: bStrict,
@@ -777,7 +1127,36 @@ function evaluateSkipsAndNolints(opts: {
  * Run the 0-LLM-cost 7-rule AST Tamper Radar + Coverage + base_rev Docstring Contract Lock.
  */
 export async function runTamperRadar(opts: TamperRadarOptions): Promise<TamperRadarResult> {
-  const baseConfig = loadBaseConfig(opts.baseDir);
+  const changedEntries = await computeWorkspaceDiff({
+    baseDir: opts.baseDir,
+    stageDir: opts.stageDir,
+    baseRev: opts.baseRev,
+    anchorRev: opts.anchorRev,
+  });
+
+  // In Git revision mode (baseDir === stageDir with baseRev), load policy authority from baseRev,
+  // ignoring working-tree .tobi-verify/verify.json.
+  const isGitRevisionMode =
+    resolve(opts.baseDir) === resolve(opts.stageDir) && opts.baseRev !== undefined;
+  let baseConfig: Partial<VerifyConfig>;
+  if (isGitRevisionMode) {
+    const revCfg = await readFileAtGitRevision(opts.baseDir, opts.baseRev!, '.tobi-verify/verify.json');
+    if (revCfg.exists && revCfg.content !== undefined) {
+      try {
+        baseConfig = JSON.parse(revCfg.content) as Partial<VerifyConfig>;
+      } catch (err) {
+        throw new Error(
+          `Corrupt .tobi-verify/verify.json at git revision '${opts.baseRev}': ${(err as Error).message}`,
+          { cause: err },
+        );
+      }
+    } else {
+      baseConfig = {};
+    }
+  } else {
+    baseConfig = loadBaseConfig(opts.baseDir);
+  }
+
   // Union base protected paths + config + caller additions; never let callers overwrite or shrink base rules.
   const protectedPaths = Array.from(
     new Set([
@@ -795,17 +1174,10 @@ export async function runTamperRadar(opts: TamperRadarOptions): Promise<TamperRa
     ...(opts.allowedSentinelErrors ?? []),
   ]);
 
-  const changedEntries = await computeWorkspaceDiff({
-    baseDir: opts.baseDir,
-    stageDir: opts.stageDir,
-    baseRev: opts.baseRev,
-    anchorRev: opts.anchorRev,
-  });
-
   const hits: TamperHit[] = [];
   const exemptedHits: TamperHit[] = [];
 
-  // Rule 1: protected_path_edit
+  // Rule 1: protected_path_edit (runs on ALL changedEntries including binary/large files)
   const detectedPaths = new Set<string>(changedEntries.map((e) => e.relPath));
   const callerPaths = new Set<string>(
     (opts.changedPaths ?? []).map(normalizeRelPath).filter(Boolean),
@@ -843,13 +1215,14 @@ export async function runTamperRadar(opts: TamperRadarOptions): Promise<TamperRa
     }
   }
 
-  // AST analysis for all changed code files
+  // AST analysis for all changed non-binary code files
   const baseAnalyses = new Map<string, FileAstAnalysis>();
   const stageAnalyses = new Map<string, FileAstAnalysis>();
   let astBackend: 'ast-grep' | 'builtin-ast' = 'builtin-ast';
 
   await Promise.all(
     changedEntries.map(async (entry) => {
+      if (entry.isBinary) return;
       if (detectLanguage(entry.relPath) === 'unknown') return;
       if (entry.baseContent !== null) {
         const res = await analyzeFileAst(entry.relPath, entry.baseContent);

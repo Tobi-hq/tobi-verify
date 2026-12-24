@@ -427,11 +427,14 @@ describe('Audit Regressions: P0/P1 Isolation, Policy, Scope, Critic Completion, 
     assert.equal(outCorrupt.bundle.critic.completion_status, 'failed');
     assert.ok((outCorrupt.bundle.critic.parse_errors?.length ?? 0) >= 1);
 
-    // Case 4 (control): Valid parsed empty [] with 2 completed calls succeeds cleanly at L3_FALSIFICATION_CLEAN + auto_promote
+    // Case 4 (control): Valid parsed empty [] with 2 completed calls and explicit production-origin
+    // control provider succeeds cleanly at L3_FALSIFICATION_CLEAN + auto_promote (G4 keeps default mock restricted)
     const validEmptyProvider = new MockCriticProvider({
       defaultModel: 'claude-sonnet-5.5',
       family: 'anthropic',
       costPerCallUsd: 0.01,
+      isMock: false,
+      providerOrigin: 'production',
       responses: {
         task_first_checklist: JSON.stringify([{ id: 'chk-1', requirement: 'req', weight: 1 }]),
         diff_analysis: '[]',

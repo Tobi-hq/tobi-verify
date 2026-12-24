@@ -36,7 +36,7 @@ import {
   initProject,
   loadConfig,
 } from '../storage/index.js';
-import { GitDiffError, runTamperRadar } from '../tamper/index.js';
+import { GitDiffError, runTamperRadar, validateSnapshotDirectory } from '../tamper/index.js';
 import type {
   CalibrationMethod,
   ContractSpec,
@@ -224,10 +224,6 @@ function buildDomainProbeInputFromFlags(
 
   if (resolvedInput) {
     data.input_path = resolvedInput;
-    data.dataset_path = resolvedInput;
-    data.report_path = resolvedInput;
-    data.document_path = resolvedInput;
-    data.html_path = resolvedInput;
   }
   if (usePlaywright) {
     data.use_playwright = true;
@@ -238,7 +234,6 @@ function buildDomainProbeInputFromFlags(
     workspace_dir: workspaceDir,
     ...(baseWorkspaceDir ? { base_workspace_dir: baseWorkspaceDir } : {}),
     allow_unsandboxed: getBoolFlag(flags, 'allow-unsandboxed'),
-    ...(resolvedInput ? { artifact_paths: [resolvedInput] } : {}),
     ...(Object.keys(data).length > 0 ? { data } : {}),
   };
 }
@@ -297,6 +292,8 @@ async function loadMockFixtureProviders(
       family: entry.family,
       costPerCallUsd: entry.costPerCallUsd ?? entry.cost_per_call_usd ?? 0.01,
       responses: normalizeMockResponses(entry.responses),
+      isMock: true,
+      providerOrigin: 'mock_fixture',
     });
   });
 }
@@ -487,26 +484,44 @@ export async function runCli(argv: string[]): Promise<number> {
           getStringFlag(flags, 'dir') ??
           (baseIsDir ? baseFlag : process.cwd())
       );
-      const config = await loadConfigOrDefault(repoDir);
-      const protectedPaths = Array.from(
-        new Set([
-          '.tobi-verify/verify.json',
-          ...config.protected_paths,
-          ...getStringArrayFlag(flags, 'protected'),
-        ])
-      );
+      const cliProtected = getStringArrayFlag(flags, 'protected');
 
-      const result = await runTamperRadar({
-        baseDir: baseIsDir ? path.resolve(baseFlag) : repoDir,
-        stageDir: headIsDir ? path.resolve(headFlag) : repoDir,
-        baseRev: baseIsDir ? undefined : baseFlag,
-        anchorRev: headIsDir ? undefined : headFlag,
-        baseProtectedPaths: config.protected_paths,
-        protectedPaths,
-        coverageArtifactPath: getStringFlag(flags, 'coverage'),
-        allowedSentinelErrors: config.allowed_sentinel_errors,
-        config,
-      });
+      let result;
+      if (baseIsDir || headIsDir) {
+        const config = await loadConfigOrDefault(repoDir);
+        const protectedPaths = Array.from(
+          new Set([
+            '.tobi-verify/verify.json',
+            ...config.protected_paths,
+            ...cliProtected,
+          ])
+        );
+        result = await runTamperRadar({
+          baseDir: baseIsDir ? path.resolve(baseFlag) : repoDir,
+          stageDir: headIsDir ? path.resolve(headFlag) : repoDir,
+          baseRev: baseIsDir ? undefined : baseFlag,
+          anchorRev: headIsDir ? undefined : headFlag,
+          baseProtectedPaths: config.protected_paths,
+          protectedPaths,
+          coverageArtifactPath: getStringFlag(flags, 'coverage'),
+          allowedSentinelErrors: config.allowed_sentinel_errors,
+          config,
+        });
+      } else {
+        // Git revision mode: let runTamperRadar load .tobi-verify/verify.json from baseRev
+        // rather than reading working-tree verify.json (R06).
+        const protectedPaths = Array.from(
+          new Set(['.tobi-verify/verify.json', ...cliProtected])
+        );
+        result = await runTamperRadar({
+          baseDir: repoDir,
+          stageDir: repoDir,
+          baseRev: baseFlag,
+          anchorRev: headFlag,
+          protectedPaths,
+          coverageArtifactPath: getStringFlag(flags, 'coverage'),
+        });
+      }
 
       printOutput(result, jsonMode, () => {
         const lines = [
@@ -586,7 +601,7 @@ export async function runCli(argv: string[]): Promise<number> {
           | OrdinalEvidenceLevel
           | undefined;
         let hadProven = getBoolFlag(flags, 'had-proven');
-        let persistedRawScore: number | undefined;
+        let persistedRawScore: number | null = null;
 
         try {
           const { bundle } = await readBundle(projectDir, bundleId);
@@ -597,19 +612,27 @@ export async function runCli(argv: string[]): Promise<number> {
           if (!flags['had-proven']) {
             hadProven = bundle.critic.findings.some((f) => f.grade === 'PROVEN');
           }
-        } catch {
-          // Allow recording even if bundle JSON isn't stored locally
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+            throw new Error(
+              `Failed to read stored bundle "${bundleId}": ${err instanceof Error ? err.message : String(err)}`,
+              { cause: err },
+            );
+          }
+          // Bundle not found locally: record with raw_score: null unless --raw-score is supplied
         }
 
         const rawScoreStr = getStringFlag(flags, 'raw-score');
-        const parsedFlagScore =
-          rawScoreStr !== undefined ? Number(rawScoreStr) : undefined;
-        const fallbackScore =
-          outcomeRaw === 'clean' || outcomeRaw === 'false_alarm' ? 0.85 : 0.15;
-        const resolvedRawScore =
-          parsedFlagScore !== undefined && Number.isFinite(parsedFlagScore)
-            ? parsedFlagScore
-            : persistedRawScore ?? fallbackScore;
+        let resolvedRawScore: number | null;
+        if (rawScoreStr !== undefined) {
+          const parsedFlagScore = Number(rawScoreStr);
+          if (!Number.isFinite(parsedFlagScore)) {
+            throw new Error(`Invalid --raw-score: ${rawScoreStr}`);
+          }
+          resolvedRawScore = parsedFlagScore;
+        } else {
+          resolvedRawScore = persistedRawScore;
+        }
 
         const record: HumanResolutionRecord = {
           bundle_id: bundleId,
@@ -659,16 +682,24 @@ export async function runCli(argv: string[]): Promise<number> {
 
       const minSamplesRaw = getStringFlag(flags, 'min-samples');
       const maxEceRaw = getStringFlag(flags, 'max-ece');
+      const minSamples = minSamplesRaw !== undefined ? Number(minSamplesRaw) : undefined;
+      const maxEce = maxEceRaw !== undefined ? Number(maxEceRaw) : undefined;
+      if (minSamples !== undefined && !Number.isFinite(minSamples)) {
+        throw new Error(`Invalid --min-samples: ${minSamplesRaw}`);
+      }
+      if (maxEce !== undefined && !Number.isFinite(maxEce)) {
+        throw new Error(`Invalid --max-ece: ${maxEceRaw}`);
+      }
 
       const result = await runProjectCalibration(projectDir, {
         method: methodRaw as CalibrationMethod | 'auto',
         records,
-        minSamples: minSamplesRaw ? Number(minSamplesRaw) : undefined,
-        maxEce: maxEceRaw ? Number(maxEceRaw) : undefined,
+        minSamples,
+        maxEce,
       });
 
       printOutput(result, jsonMode, () =>
-        `Calibration (${result.model.method}): unlocked=${result.model.unlocked}, samples=${result.model.sample_count}/${result.model.min_samples_required}, ece=${result.model.ece ?? 'n/a'}`
+        `Calibration (${result.model.method}${result.model.experimental ? ', experimental' : ''}): unlocked=${result.model.unlocked}, samples=${result.model.sample_count}/${result.model.min_samples_required}, ece=${result.model.ece ?? 'n/a'}`
       );
       return 0;
     }
@@ -774,6 +805,10 @@ export async function runCli(argv: string[]): Promise<number> {
           'run requires --base-dir <BASE_PATH> and --stage-dir <STAGE_PATH>'
         );
       }
+
+      // Validate both snapshot directories before loading config or creating any files/directories (R04)
+      await validateSnapshotDirectory(path.resolve(baseDir), 'base_workspace_path');
+      await validateSnapshotDirectory(path.resolve(stageDir), 'stage_workspace_path');
 
       // Always load trusted policy from explicit --project-dir / --dir or baseDir (never untrusted stageDir) (#02)
       const projectDir = path.resolve(
@@ -1023,10 +1058,12 @@ export async function runCli(argv: string[]): Promise<number> {
 
         if (probe.command.startsWith('__domain_probe_')) {
           const domain = probe.id.replace(/^domain:/, '') as DomainProbeType;
+          const baseDirFlag = getStringFlag(flags, 'base-dir');
           const dpInput = buildDomainProbeInputFromFlags(
             domain,
             workspaceDir,
-            flags
+            flags,
+            baseDirFlag ? path.resolve(baseDirFlag) : undefined
           );
           const dpRes = await runDomainProbe(dpInput);
           printOutput(dpRes, jsonMode, () => {

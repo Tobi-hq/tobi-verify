@@ -183,8 +183,15 @@ describe('M2 End-to-End Standard Tier, Holdouts, L3 Critic & CLI Suite', () => {
     const runJson = JSON.parse(runRes.stdout) as { bundle: EvidenceBundle };
     const bundle = runJson.bundle;
     assert.equal(bundle.verdict, 'passed');
+    assert.equal(bundle.critic.enabled, true);
+    assert.equal(bundle.critic.completion_status, 'complete');
+    assert.equal(bundle.critic.llm_calls_made, 2);
+    assert.equal(bundle.critic.is_mock, true);
+    assert.equal(bundle.critic.provider_origin, 'mock_fixture');
     assert.equal(bundle.evidence_level, 'L3_FALSIFICATION_CLEAN');
-    assert.equal(bundle.routing, 'auto_promote');
+    // R08: CLI mock fixtures cannot produce production auto_promote receipts
+    assert.notEqual(bundle.routing, 'auto_promote');
+    assert.equal(bundle.routing, 'human_spot_check');
     assert.equal(bundle.holdout_budget.queries_used, 1);
     assert.equal(bundle.holdout_budget.max_queries, 3);
     assert.ok(bundle.probes.some((p) => p.kind === 'holdout' && p.visibility === 'secret'));

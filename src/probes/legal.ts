@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import path from 'node:path';
 import type {
   DomainProbeFinding,
   DomainProbeInput,
@@ -7,7 +7,10 @@ import type {
 } from '../types/index.js';
 import {
   buildMissingInputDomainResult,
+  canonicalizePath,
+  deduplicateDomainInputPaths,
   discoverDomainWorkspaceFiles,
+  isPathStrictlyInside,
 } from './domain-packs.js';
 
 export interface LegalRegistryEntry {
@@ -96,20 +99,84 @@ const LEGAL_PAYLOAD_KEYS = new Set([
   'base_protected_clauses',
 ]);
 
-function loadLegalPayload(input: DomainProbeInput): LegalProbePayload {
+interface LegalHarnessError {
+  location: string;
+  reason: string;
+}
+
+interface LoadedLegalPayload {
+  payload: LegalProbePayload;
+  harnessErrors: LegalHarnessError[];
+}
+
+interface BaseDocumentResolution {
+  documentText?: string;
+  harnessError?: string;
+}
+
+function resolveTrustedBaseDocument(
+  baseWorkspaceDir: string | undefined,
+  relativePath: string,
+  isJson: boolean,
+): BaseDocumentResolution {
+  if (!baseWorkspaceDir) return {};
+  const canonBaseDir = canonicalizePath(baseWorkspaceDir);
+  const baseCandidate = path.resolve(canonBaseDir, relativePath);
+  if (!existsSync(baseCandidate)) return {};
+  const canonBaseFile = canonicalizePath(baseCandidate);
+  if (!isPathStrictlyInside(canonBaseDir, canonBaseFile)) return {};
+
+  let raw: string;
+  try {
+    raw = readFileSync(canonBaseFile, 'utf8');
+  } catch (err) {
+    return {
+      harnessError: `Failed to read base legal document "${relativePath}": ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!isJson) {
+    return { documentText: raw };
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const docText = (parsed as Record<string, unknown>).document_text;
+      if (typeof docText === 'string') {
+        return { documentText: docText };
+      }
+    }
+    return {};
+  } catch (err) {
+    return {
+      harnessError: `Failed to parse base legal JSON "${relativePath}": ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+function loadLegalPayload(input: DomainProbeInput): LoadedLegalPayload {
   const data = (input.data ?? {}) as LegalProbePayload;
   const payload: LegalProbePayload = {
     ...data,
     subjective_notes: [...(data.subjective_notes ?? [])],
   };
+  const harnessErrors: LegalHarnessError[] = [];
 
   if (data.registry_path && !payload.authoritative_registry) {
-    const regFull = resolve(input.workspace_dir, data.registry_path);
-    if (existsSync(regFull)) {
+    const [regEntry] = deduplicateDomainInputPaths(
+      input.workspace_dir,
+      [data.registry_path],
+      { rejectOutsideWorkspace: true },
+    );
+    if (regEntry && existsSync(regEntry.canonicalPath)) {
       try {
-        payload.authoritative_registry = JSON.parse(readFileSync(regFull, 'utf8')) as LegalProbePayload['authoritative_registry'];
-      } catch {
-        // ignore invalid json
+        payload.authoritative_registry = JSON.parse(readFileSync(regEntry.canonicalPath, 'utf8')) as LegalProbePayload['authoritative_registry'];
+      } catch (err) {
+        harnessErrors.push({
+          location: regEntry.relativePath,
+          reason: `Failed to parse legal registry JSON "${regEntry.relativePath}": ${err instanceof Error ? err.message : String(err)}`,
+        });
       }
     }
   }
@@ -146,13 +213,18 @@ function loadLegalPayload(input: DomainProbeInput): LegalProbePayload {
         ],
       });
 
-  for (const rel of candidateFiles) {
-    const full = resolve(input.workspace_dir, rel);
-    if (!existsSync(full)) continue;
-    const lower = rel.toLowerCase();
+  const dedupedFiles = deduplicateDomainInputPaths(
+    input.workspace_dir,
+    candidateFiles,
+    { rejectOutsideWorkspace: true },
+  );
+
+  for (const entry of dedupedFiles) {
+    if (!existsSync(entry.canonicalPath)) continue;
+    const lower = entry.canonicalPath.toLowerCase();
     if (lower.endsWith('.json')) {
       try {
-        const parsed = JSON.parse(readFileSync(full, 'utf8')) as unknown;
+        const parsed = JSON.parse(readFileSync(entry.canonicalPath, 'utf8')) as unknown;
         if (Array.isArray(parsed) && !payload.authoritative_registry && lower.includes('registry')) {
           payload.authoritative_registry = parsed as LegalRegistryEntry[];
         } else if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -167,25 +239,51 @@ function loadLegalPayload(input: DomainProbeInput): LegalProbePayload {
                 ...(data.subjective_notes ?? []),
               ],
             });
+            const baseRes = resolveTrustedBaseDocument(
+              input.base_workspace_dir,
+              entry.relativePath,
+              true,
+            );
+            if (baseRes.harnessError) {
+              harnessErrors.push({
+                location: entry.relativePath,
+                reason: baseRes.harnessError,
+              });
+            } else if (baseRes.documentText !== undefined && data.base_document_text === undefined) {
+              // Trusted base_workspace_dir overrides any untrusted stage JSON base_document_text
+              payload.base_document_text = baseRes.documentText;
+            }
           } else if (lower.includes('registry') && !payload.authoritative_registry) {
             payload.authoritative_registry = parsed as Record<string, boolean | LegalRegistryEntry>;
           }
         }
-      } catch {
-        // ignore invalid json
+      } catch (err) {
+        if (hasExplicitInput) {
+          harnessErrors.push({
+            location: entry.relativePath,
+            reason: `Failed to parse legal input JSON "${entry.relativePath}": ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
       }
     } else if (!payload.document_text) {
-      payload.document_text = readFileSync(full, 'utf8');
-      if (input.base_workspace_dir && !payload.base_document_text) {
-        const baseFull = resolve(input.base_workspace_dir, rel);
-        if (existsSync(baseFull)) {
-          payload.base_document_text = readFileSync(baseFull, 'utf8');
-        }
+      payload.document_text = readFileSync(entry.canonicalPath, 'utf8');
+      const baseRes = resolveTrustedBaseDocument(
+        input.base_workspace_dir,
+        entry.relativePath,
+        false,
+      );
+      if (baseRes.harnessError) {
+        harnessErrors.push({
+          location: entry.relativePath,
+          reason: baseRes.harnessError,
+        });
+      } else if (baseRes.documentText !== undefined && data.base_document_text === undefined) {
+        payload.base_document_text = baseRes.documentText;
       }
     }
   }
 
-  return payload;
+  return { payload, harnessErrors };
 }
 
 function extractCitationsFromText(text: string): string[] {
@@ -293,11 +391,24 @@ function extractProtectedClausesFromBase(baseText: string): string[] {
  */
 export async function runLegalProbe(input: DomainProbeInput): Promise<DomainProbeResult> {
   const start = Date.now();
-  const payload = loadLegalPayload(input);
+  const { payload, harnessErrors } = loadLegalPayload(input);
   const doc = payload.document_text ?? '';
   const normDoc = normalizeWs(doc);
   const proven: DomainProbeFinding[] = [];
   const advisory: DomainProbeFinding[] = [];
+
+  for (let i = 0; i < harnessErrors.length; i++) {
+    const err = harnessErrors[i];
+    advisory.push({
+      id: `legal-harness-err-${i + 1}`,
+      domain: 'legal',
+      grade: 'ADVISORY',
+      check: 'harness_error',
+      summary: err.reason,
+      worker_safe_summary: err.reason,
+      location: err.location,
+    });
+  }
 
   // 1. Statute / case citation lookup against authoritative registry
   const citations = [
@@ -478,6 +589,29 @@ export async function runLegalProbe(input: DomainProbeInput): Promise<DomainProb
     (payload.banned_terms?.length ?? 0) +
     (payload.effective_date ? 1 : 0) +
     protectedClauses.length;
+
+  if (harnessErrors.length > 0) {
+    const statusReason = harnessErrors.map((e) => e.reason).join('; ');
+    return {
+      domain: 'legal',
+      probe_id: 'domain:legal',
+      passed: false,
+      status: 'harness_error',
+      executed_checks: executedChecks,
+      status_reason: statusReason,
+      proven_defects: proven,
+      advisory_notes: advisory,
+      metrics: {
+        citations_checked: uniqueCitations.length,
+        defined_terms_count: extractedDefs.counts.size,
+        executed_checks: executedChecks,
+        proven_defects: proven.length,
+        advisory_notes: advisory.length,
+      },
+      duration_ms: Date.now() - start,
+      summary: `Legal probe harness error: ${statusReason}`,
+    };
+  }
 
   if (executedChecks === 0) {
     return buildMissingInputDomainResult(

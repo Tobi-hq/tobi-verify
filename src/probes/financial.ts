@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { CleanroomRunner } from '../sandbox/index.js';
 import type {
   CleanroomExecOptions,
@@ -10,6 +9,7 @@ import type {
 } from '../types/index.js';
 import {
   buildMissingInputDomainResult,
+  deduplicateDomainInputPaths,
   discoverDomainWorkspaceFiles,
 } from './domain-packs.js';
 
@@ -212,18 +212,23 @@ function loadFinancialPayload(input: DomainProbeInput): {
         ...candidateFiles.filter((f) => f.toLowerCase().endsWith('.json')),
       ];
 
-  for (const rel of orderedCandidates) {
-    const full = resolve(input.workspace_dir, rel);
-    if (!existsSync(full)) continue;
-    const raw = readFileSync(full, 'utf8');
-    const lower = rel.toLowerCase();
+  const dedupedCandidates = deduplicateDomainInputPaths(
+    input.workspace_dir,
+    orderedCandidates,
+  );
+
+  for (const entry of dedupedCandidates) {
+    if (!existsSync(entry.canonicalPath)) continue;
+    const raw = readFileSync(entry.canonicalPath, 'utf8');
+    const lower = entry.canonicalPath.toLowerCase();
+    const label = entry.relativePath || entry.canonicalPath;
     if (lower.endsWith('.csv')) {
       const parsed = parseDelimitedTable(raw, ',');
       if (rows.length === 0) {
         columns = parsed.columns;
         rows = parsed.rows;
       } else if (parsed.rows.length > 0) {
-        extraDatasets.push({ file: rel, columns: parsed.columns, rows: parsed.rows });
+        extraDatasets.push({ file: label, columns: parsed.columns, rows: parsed.rows });
       }
     } else if (lower.endsWith('.tsv')) {
       const parsed = parseDelimitedTable(raw, '\t');
@@ -231,7 +236,7 @@ function loadFinancialPayload(input: DomainProbeInput): {
         columns = parsed.columns;
         rows = parsed.rows;
       } else if (parsed.rows.length > 0) {
-        extraDatasets.push({ file: rel, columns: parsed.columns, rows: parsed.rows });
+        extraDatasets.push({ file: label, columns: parsed.columns, rows: parsed.rows });
       }
     } else if (lower.endsWith('.json')) {
       try {
@@ -247,7 +252,7 @@ function loadFinancialPayload(input: DomainProbeInput): {
               rows = objRows;
               columns = [...colSet];
             } else {
-              extraDatasets.push({ file: rel, columns: [...colSet], rows: objRows });
+              extraDatasets.push({ file: label, columns: [...colSet], rows: objRows });
             }
           }
         } else if (j && typeof j === 'object' && !Array.isArray(j)) {

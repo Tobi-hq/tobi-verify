@@ -1,4 +1,5 @@
 import type {
+  AchResult,
   CriticResult,
   OrdinalEvidenceLevel,
   PolicyAuditResult,
@@ -17,6 +18,7 @@ export interface RouteVerificationInput {
   changedPaths: string[];
   lowRiskAutoAllowlist: string[];
   policyAudit?: PolicyAuditResult;
+  ach?: AchResult;
   disputedSpec?: boolean;
   holdoutBudgetExhausted?: boolean;
   routingCeiling?: RoutingDecision;
@@ -160,6 +162,24 @@ export function routeVerification(
     };
   }
 
+  if (input.ach?.baseline_test_status === 'failed') {
+    const exitInfo =
+      input.ach.baseline_test_exit_code !== undefined
+        ? ` (exit_code=${input.ach.baseline_test_exit_code})`
+        : '';
+    reasons.push(
+      `ACH baseline test suite failed on head_rev${exitInfo}${input.ach.baseline_test_error ? `: ${input.ach.baseline_test_error}` : ''}`
+    );
+    return {
+      verdict: 'failed',
+      evidence_level: criticComplete
+        ? 'L3_FALSIFICATION_EXECUTED'
+        : 'L0_UNVERIFIED_GREEN',
+      routing: 'human_required',
+      reasons,
+    };
+  }
+
   // All executed probes & falsification checks passed!
   const hasPassingHardGateWitness = input.probes.some(
     (p) =>
@@ -194,6 +214,18 @@ export function routeVerification(
       `Probe(s) did not complete cleanly: ${incompleteProbes
         .map((p) => `${p.id} (${p.status})`)
         .join(', ')}`
+    );
+    return {
+      verdict: 'passed',
+      evidence_level: evidenceLevel,
+      routing: 'human_required',
+      reasons,
+    };
+  }
+
+  if (input.ach?.baseline_test_status === 'harness_error') {
+    reasons.push(
+      `ACH baseline test harness error${input.ach.baseline_test_error ? `: ${input.ach.baseline_test_error}` : ''}`
     );
     return {
       verdict: 'passed',
@@ -244,6 +276,28 @@ export function routeVerification(
     };
   }
 
+  if (input.critic.budget_overshot) {
+    reasons.push('Critic cost budget overshot cap; human review required');
+    return {
+      verdict: 'passed',
+      evidence_level: evidenceLevel,
+      routing: 'human_required',
+      reasons,
+    };
+  }
+
+  if (input.routingCeiling === 'human_required') {
+    reasons.push(
+      'Routing ceiling (human_required) applied for critic/domain/revision evidence'
+    );
+    return {
+      verdict: 'passed',
+      evidence_level: evidenceLevel,
+      routing: 'human_required',
+      reasons,
+    };
+  }
+
   // Tamper Radar HIGH/MEDIUM hits always block auto_promote
   const hasHighTamper = activeTamperHits.some((h) => h.severity === 'HIGH');
   const hasMediumTamper = activeTamperHits.some((h) => h.severity === 'MEDIUM');
@@ -268,7 +322,30 @@ export function routeVerification(
     };
   }
 
+  const isMockCritic =
+    input.critic.is_mock === true ||
+    input.critic.provider_origin === 'mock_fixture' ||
+    input.critic.provider_origin === 'mock_sdk';
+
   if (evidenceLevel === 'L0_UNVERIFIED_GREEN') {
+    if (isMockCritic) {
+      reasons.push('Critic used mock provider; production auto_promote disabled');
+      return {
+        verdict: 'passed',
+        evidence_level: evidenceLevel,
+        routing: 'human_spot_check',
+        reasons,
+      };
+    }
+    if (input.routingCeiling === 'human_spot_check') {
+      reasons.push('Routing ceiling (human_spot_check) applied');
+      return {
+        verdict: 'passed',
+        evidence_level: evidenceLevel,
+        routing: 'human_spot_check',
+        reasons,
+      };
+    }
     const allowlisted =
       input.changedPaths.length > 0 &&
       matchesAllowlist(input.changedPaths, input.lowRiskAutoAllowlist);
@@ -295,6 +372,24 @@ export function routeVerification(
   }
 
   if (evidenceLevel === 'L1_WITNESS_VERIFIED') {
+    if (isMockCritic) {
+      reasons.push('Critic used mock provider; production auto_promote disabled');
+      return {
+        verdict: 'passed',
+        evidence_level: evidenceLevel,
+        routing: 'human_spot_check',
+        reasons,
+      };
+    }
+    if (input.routingCeiling === 'human_spot_check') {
+      reasons.push('Routing ceiling (human_spot_check) applied');
+      return {
+        verdict: 'passed',
+        evidence_level: evidenceLevel,
+        routing: 'human_spot_check',
+        reasons,
+      };
+    }
     reasons.push('Passing witness probe(s) with clean Tamper Radar');
     return {
       verdict: 'passed',
@@ -305,7 +400,17 @@ export function routeVerification(
   }
 
   // L2_CRITIC_CLEAN / L3_FALSIFICATION_CLEAN
-  if (input.routingCeiling === 'human_spot_check' || input.routingCeiling === 'human_required') {
+  if (isMockCritic) {
+    reasons.push('Critic used mock provider; production auto_promote disabled');
+    return {
+      verdict: 'passed',
+      evidence_level: evidenceLevel,
+      routing: 'human_spot_check',
+      reasons,
+    };
+  }
+
+  if (input.routingCeiling === 'human_spot_check') {
     reasons.push(
       `Routing ceiling (${input.routingCeiling}) applied for critic/domain evidence`
     );
@@ -317,9 +422,13 @@ export function routeVerification(
     };
   }
 
-  if (input.critic.diversity === 'same_family' && !hasPassingHardGateWitness) {
+  if (
+    (input.critic.diversity === 'same_family' ||
+      input.critic.diversity === 'unknown_builder') &&
+    !hasPassingHardGateWitness
+  ) {
     reasons.push(
-      'Single-family BYOK critic without hard-gate witness caps at human_spot_check'
+      'Single-family or unknown-builder critic without hard-gate witness caps at human_spot_check'
     );
     return {
       verdict: 'passed',

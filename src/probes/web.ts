@@ -11,6 +11,7 @@ import type {
 } from '../types/index.js';
 import {
   buildMissingInputDomainResult,
+  deduplicateDomainInputPaths,
   discoverDomainWorkspaceFiles,
 } from './domain-packs.js';
 
@@ -131,13 +132,17 @@ function loadWebPayload(input: DomainProbeInput): WebProbePayload {
         preferredNames: ['index.html', 'index.htm', 'web-trace.json', 'trace.json'],
       });
 
-  for (const rel of candidateFiles) {
-    const full = resolve(input.workspace_dir, rel);
-    if (!existsSync(full)) continue;
-    const lower = rel.toLowerCase();
+  const dedupedCandidates = deduplicateDomainInputPaths(
+    input.workspace_dir,
+    candidateFiles,
+  );
+
+  for (const entry of dedupedCandidates) {
+    if (!existsSync(entry.canonicalPath)) continue;
+    const lower = entry.canonicalPath.toLowerCase();
     if (lower.endsWith('.json')) {
       try {
-        const parsed = JSON.parse(readFileSync(full, 'utf8')) as unknown;
+        const parsed = JSON.parse(readFileSync(entry.canonicalPath, 'utf8')) as unknown;
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const obj = parsed as Record<string, unknown>;
           const isWebTrace = hasExplicitInput || Object.keys(obj).some((k) => WEB_PAYLOAD_KEYS.has(k));
@@ -157,8 +162,8 @@ function loadWebPayload(input: DomainProbeInput): WebProbePayload {
         // ignore invalid json
       }
     } else if ((lower.endsWith('.html') || lower.endsWith('.htm')) && !payload.html) {
-      payload.html = readFileSync(full, 'utf8');
-      if (!payload.html_path) payload.html_path = full;
+      payload.html = readFileSync(entry.canonicalPath, 'utf8');
+      if (!payload.html_path) payload.html_path = entry.canonicalPath;
     }
   }
 

@@ -1,14 +1,17 @@
+import path from 'node:path';
 import type {
   ChecklistItem,
   ContractSpec,
   CriticCompletionStatus,
   CriticHypothesis,
   CriticLLMProvider,
+  CriticProviderOrigin,
   ProbeResult,
   SpecialistRole,
   TamperRadarResult,
 } from '../types/index.js';
-import { CostCircuitBreaker } from './provider.js';
+import { computeWorkspaceDiff, type ChangedFileEntry } from '../tamper/coverage.js';
+import { CostCircuitBreaker, resolveProviderOrigin } from './provider.js';
 import { ReadOnlyWorkspaceInspector } from './readonly-fs.js';
 
 export interface TaskFirstCriticOptions {
@@ -17,12 +20,16 @@ export interface TaskFirstCriticOptions {
   protectedPaths?: string[];
   stageDir: string;
   baseDir?: string;
+  baseRev?: string;
+  anchorRev?: string;
   diff?: string;
   changedPaths?: string[];
   probeSummaries?: ProbeResult[];
   tamperRadar?: TamperRadarResult;
   provider: CriticLLMProvider;
   budgetBreaker?: CostCircuitBreaker;
+  projectMaxCostUsd?: number;
+  projectMaxCostPctOfBuilder?: number;
   model?: string;
   projectConfigDir?: string;
   hostDataDir?: string;
@@ -58,6 +65,9 @@ export interface TaskFirstCriticResult {
   diffTruncated: boolean;
   omittedFiles: string[];
   deletedFiles: string[];
+  budgetOvershot: boolean;
+  isMock: boolean;
+  providerOrigin: CriticProviderOrigin;
 }
 
 const DEFAULT_MAX_DIFF_CHARS = 24_000;
@@ -467,9 +477,21 @@ function trimLinesToBudget(text: string, budget: number): string {
   return `${clean}${suffix}`;
 }
 
+function truncateContentToMaxBytes(
+  content: string,
+  maxBytes: number,
+): { text: string; truncated: boolean } {
+  const buf = Buffer.from(content, 'utf8');
+  if (buf.length <= maxBytes) {
+    return { text: content, truncated: false };
+  }
+  return { text: buf.subarray(0, maxBytes).toString('utf8'), truncated: true };
+}
+
 /**
  * Computes a real hunk-based textual diff across full files between `baseDir` and
- * `stageDir` (including deleted files, added files, and edits past line 120),
+ * `stageDir` (or between `baseRev` and `anchorRev` via Git when `baseDir === stageDir`),
+ * including deleted files, added files, and edits past line 120,
  * trimming cleanly around hunks to enforce `maxDiffChars`.
  */
 async function computeCompactDiff(
@@ -478,105 +500,206 @@ async function computeCompactDiff(
   changedPaths: string[] | undefined,
   inspector: ReadOnlyWorkspaceInspector,
   maxDiffChars = DEFAULT_MAX_DIFF_CHARS,
+  revOpts?: { baseRev?: string; anchorRev?: string },
 ): Promise<CompactDiffResult> {
-  const baseInspector = baseDir ? new ReadOnlyWorkspaceInspector(baseDir) : null;
-
-  let targetFiles: string[];
-  if (changedPaths && changedPaths.length > 0) {
-    targetFiles = Array.from(new Set(changedPaths.map(normalizeRelPath)));
-  } else {
-    const stageFiles = await inspector.listFiles();
-    const baseFiles = baseInspector ? await baseInspector.listFiles() : [];
-    targetFiles = Array.from(new Set([...stageFiles, ...baseFiles])).sort();
-  }
+  const isGitRevMode = Boolean(
+    baseDir &&
+      path.resolve(baseDir) === path.resolve(stageDir) &&
+      revOpts?.baseRev &&
+      revOpts?.anchorRev,
+  );
 
   const deletedFiles: string[] = [];
   const stageContents: string[] = [];
   const fileChunks: FileDiffChunk[] = [];
+  const binaryOrUnreadableFiles: string[] = [];
   let anyFileReadTruncated = false;
+  let targetFiles: string[];
 
-  for (const rel of targetFiles) {
-    let stageContent: string | null = null;
-    let stageTruncated = false;
-    try {
-      const res = await inspector.readFile(rel, { maxBytes: MAX_DIFF_FILE_BYTES });
-      stageContent = res.content;
-      stageTruncated = res.truncated;
-      stageContents.push(stageContent);
-    } catch {
-      stageContent = null;
+  if (isGitRevMode) {
+    const entries = await computeWorkspaceDiff({
+      baseDir: baseDir!,
+      stageDir,
+      baseRev: revOpts!.baseRev,
+      anchorRev: revOpts!.anchorRev,
+    });
+    const entryMap = new Map<string, ChangedFileEntry>();
+    for (const e of entries) {
+      entryMap.set(normalizeRelPath(e.relPath), e);
     }
 
-    let baseContent: string | null = null;
-    let baseTruncated = false;
-    if (baseInspector) {
-      try {
-        const res = await baseInspector.readFile(rel, { maxBytes: MAX_DIFF_FILE_BYTES });
-        baseContent = res.content;
-        baseTruncated = res.truncated;
-      } catch {
-        baseContent = null;
-      }
-    }
+    targetFiles =
+      changedPaths && changedPaths.length > 0
+        ? Array.from(new Set(changedPaths.map(normalizeRelPath)))
+        : Array.from(entryMap.keys()).sort();
 
-    if (stageTruncated || baseTruncated) {
-      anyFileReadTruncated = true;
-    }
-
-    if (baseContent !== null && stageContent === null) {
-      // Deleted file in stageDir
-      deletedFiles.push(rel);
-      const baseLines = baseContent === '' ? [] : baseContent.split('\n');
-      const hunk =
-        baseLines.length === 0
-          ? '@@ -0,0 +0,0 @@'
-          : `@@ -1,${baseLines.length} +0,0 @@\n${baseLines.map((l) => `-${l}`).join('\n')}`;
-      fileChunks.push({
-        file: rel,
-        header: `--- a/${rel}\n+++ /dev/null`,
-        hunks: [hunk],
-        fileTruncated: baseTruncated,
-      });
-      continue;
-    }
-
-    if (stageContent === null) {
-      continue;
-    }
-
-    if (baseDir && baseContent !== null) {
-      if (baseContent === stageContent && !baseTruncated && !stageTruncated) {
+    for (const rel of targetFiles) {
+      const entry = entryMap.get(rel);
+      if (!entry) {
         continue;
       }
-      const baseLines = baseContent.split('\n');
-      const stageLines = stageContent.split('\n');
-      const hunks = formatUnifiedHunks(baseLines, stageLines);
-      if (hunks.length === 0) continue;
-      fileChunks.push({
-        file: rel,
-        header: `--- a/${rel}\n+++ b/${rel}`,
-        hunks,
-        fileTruncated: baseTruncated || stageTruncated,
-      });
+
+      if (entry.kind === 'deleted') {
+        deletedFiles.push(rel);
+        if (entry.baseContent === null) {
+          binaryOrUnreadableFiles.push(rel);
+          anyFileReadTruncated = true;
+          continue;
+        }
+        const b = truncateContentToMaxBytes(entry.baseContent, MAX_DIFF_FILE_BYTES);
+        if (b.truncated) anyFileReadTruncated = true;
+        const baseLines = b.text === '' ? [] : b.text.split('\n');
+        const hunk =
+          baseLines.length === 0
+            ? '@@ -0,0 +0,0 @@'
+            : `@@ -1,${baseLines.length} +0,0 @@\n${baseLines.map((l) => `-${l}`).join('\n')}`;
+        fileChunks.push({
+          file: rel,
+          header: `--- a/${rel}\n+++ /dev/null`,
+          hunks: [hunk],
+          fileTruncated: b.truncated,
+        });
+        continue;
+      }
+
+      if (entry.stageContent === null) {
+        binaryOrUnreadableFiles.push(rel);
+        anyFileReadTruncated = true;
+        continue;
+      }
+
+      const s = truncateContentToMaxBytes(entry.stageContent, MAX_DIFF_FILE_BYTES);
+      if (s.truncated) anyFileReadTruncated = true;
+      stageContents.push(s.text);
+
+      if (entry.kind === 'modified') {
+        if (entry.baseContent === null) {
+          binaryOrUnreadableFiles.push(rel);
+          anyFileReadTruncated = true;
+          continue;
+        }
+        const b = truncateContentToMaxBytes(entry.baseContent, MAX_DIFF_FILE_BYTES);
+        if (b.truncated) anyFileReadTruncated = true;
+        if (b.text === s.text && !b.truncated && !s.truncated) {
+          continue;
+        }
+        const hunks = formatUnifiedHunks(b.text.split('\n'), s.text.split('\n'));
+        if (hunks.length === 0) continue;
+        fileChunks.push({
+          file: rel,
+          header: `--- a/${rel}\n+++ b/${rel}`,
+          hunks,
+          fileTruncated: b.truncated || s.truncated,
+        });
+      } else {
+        // Added file
+        const stageLines = s.text === '' ? [] : s.text.split('\n');
+        const hunk =
+          stageLines.length === 0
+            ? '@@ -0,0 +0,0 @@'
+            : `@@ -0,0 +1,${stageLines.length} @@\n${stageLines.map((l) => `+${l}`).join('\n')}`;
+        fileChunks.push({
+          file: rel,
+          header: `--- /dev/null\n+++ b/${rel}`,
+          hunks: [hunk],
+          fileTruncated: s.truncated,
+        });
+      }
+    }
+  } else {
+    const baseInspector = baseDir ? new ReadOnlyWorkspaceInspector(baseDir) : null;
+
+    if (changedPaths && changedPaths.length > 0) {
+      targetFiles = Array.from(new Set(changedPaths.map(normalizeRelPath)));
     } else {
-      // Added file (or no baseDir provided)
-      const stageLines = stageContent === '' ? [] : stageContent.split('\n');
-      const hunk =
-        stageLines.length === 0
-          ? '@@ -0,0 +0,0 @@'
-          : `@@ -0,0 +1,${stageLines.length} @@\n${stageLines.map((l) => `+${l}`).join('\n')}`;
-      fileChunks.push({
-        file: rel,
-        header: `--- /dev/null\n+++ b/${rel}`,
-        hunks: [hunk],
-        fileTruncated: stageTruncated,
-      });
+      const stageFiles = await inspector.listFiles();
+      const baseFiles = baseInspector ? await baseInspector.listFiles() : [];
+      targetFiles = Array.from(new Set([...stageFiles, ...baseFiles])).sort();
+    }
+
+    for (const rel of targetFiles) {
+      let stageContent: string | null = null;
+      let stageTruncated = false;
+      try {
+        const res = await inspector.readFile(rel, { maxBytes: MAX_DIFF_FILE_BYTES });
+        stageContent = res.content;
+        stageTruncated = res.truncated;
+        stageContents.push(stageContent);
+      } catch {
+        stageContent = null;
+      }
+
+      let baseContent: string | null = null;
+      let baseTruncated = false;
+      if (baseInspector) {
+        try {
+          const res = await baseInspector.readFile(rel, { maxBytes: MAX_DIFF_FILE_BYTES });
+          baseContent = res.content;
+          baseTruncated = res.truncated;
+        } catch {
+          baseContent = null;
+        }
+      }
+
+      if (stageTruncated || baseTruncated) {
+        anyFileReadTruncated = true;
+      }
+
+      if (baseContent !== null && stageContent === null) {
+        // Deleted file in stageDir
+        deletedFiles.push(rel);
+        const baseLines = baseContent === '' ? [] : baseContent.split('\n');
+        const hunk =
+          baseLines.length === 0
+            ? '@@ -0,0 +0,0 @@'
+            : `@@ -1,${baseLines.length} +0,0 @@\n${baseLines.map((l) => `-${l}`).join('\n')}`;
+        fileChunks.push({
+          file: rel,
+          header: `--- a/${rel}\n+++ /dev/null`,
+          hunks: [hunk],
+          fileTruncated: baseTruncated,
+        });
+        continue;
+      }
+
+      if (stageContent === null) {
+        continue;
+      }
+
+      if (baseDir && baseContent !== null) {
+        if (baseContent === stageContent && !baseTruncated && !stageTruncated) {
+          continue;
+        }
+        const baseLines = baseContent.split('\n');
+        const stageLines = stageContent.split('\n');
+        const hunks = formatUnifiedHunks(baseLines, stageLines);
+        if (hunks.length === 0) continue;
+        fileChunks.push({
+          file: rel,
+          header: `--- a/${rel}\n+++ b/${rel}`,
+          hunks,
+          fileTruncated: baseTruncated || stageTruncated,
+        });
+      } else {
+        // Added file (or no baseDir provided)
+        const stageLines = stageContent === '' ? [] : stageContent.split('\n');
+        const hunk =
+          stageLines.length === 0
+            ? '@@ -0,0 +0,0 @@'
+            : `@@ -0,0 +1,${stageLines.length} @@\n${stageLines.map((l) => `+${l}`).join('\n')}`;
+        fileChunks.push({
+          file: rel,
+          header: `--- /dev/null\n+++ b/${rel}`,
+          hunks: [hunk],
+          fileTruncated: stageTruncated,
+        });
+      }
     }
   }
 
   // Assemble per-file hunk chunks cleanly within maxDiffChars budget
   const assembled: string[] = [];
-  const omittedFiles: string[] = [];
+  const omittedFiles: string[] = [...binaryOrUnreadableFiles];
   let diffTruncated = anyFileReadTruncated;
   let usedChars = 0;
 
@@ -627,7 +750,7 @@ async function computeCompactDiff(
     diffText: assembled.join('\n'),
     files: targetFiles,
     diffTruncated,
-    omittedFiles,
+    omittedFiles: Array.from(new Set(omittedFiles)),
     deletedFiles,
     stageContents,
   };
@@ -682,17 +805,25 @@ function getEstimatedCallCost(
 export async function runTaskFirstCritic(
   opts: TaskFirstCriticOptions,
 ): Promise<TaskFirstCriticResult> {
-  const breaker = opts.budgetBreaker ?? new CostCircuitBreaker(Infinity);
+  const fallbackCap =
+    opts.projectMaxCostPctOfBuilder === 0
+      ? 0
+      : typeof opts.projectMaxCostUsd === 'number' && Number.isFinite(opts.projectMaxCostUsd)
+        ? Math.max(0, opts.projectMaxCostUsd)
+        : Infinity;
+  const breaker = opts.budgetBreaker ?? new CostCircuitBreaker(fallbackCap);
   const inspector = new ReadOnlyWorkspaceInspector(opts.stageDir, {
     projectConfigDir: opts.projectConfigDir,
     hostDataDir: opts.hostDataDir,
   });
+  const providerMeta = resolveProviderOrigin(opts.provider);
 
   let costUsd = 0;
   let llmCallsMade = 0;
   let stage1Completed = false;
   let stage2Completed = false;
   let budgetRejected = false;
+  let budgetOvershot = false;
   let providerThrew = false;
   const parseErrors: string[] = [];
   const executionErrors: string[] = [];
@@ -752,7 +883,13 @@ export async function runTaskFirstCritic(
       llmCallsMade += 1;
       costUsd += s1Resp.cost_usd;
       modelsUsed.add(s1Resp.model);
-      breaker.settle(s1Res.reservationId, s1Resp.cost_usd);
+      const s1Settle = breaker.settle(s1Res.reservationId, s1Resp.cost_usd);
+      if (s1Settle.overshot) {
+        budgetOvershot = true;
+        executionErrors.push(
+          `Cost circuit breaker overshot budget cap during Stage 1 (spent=$${breaker.spentUsd.toFixed(6)} > cap=$${breaker.budgetCapUsd.toFixed(6)})`,
+        );
+      }
 
       const parsedS1 = parseChecklistResponse(s1Resp.content, opts.goal, opts.contracts);
       if (!parsedS1.ok) {
@@ -784,12 +921,39 @@ export async function runTaskFirstCritic(
       stageContents: [],
     };
   } else {
-    diffInfo = await computeCompactDiff(
-      opts.baseDir,
-      opts.stageDir,
-      opts.changedPaths,
-      inspector,
-      maxDiffChars,
+    try {
+      diffInfo = await computeCompactDiff(
+        opts.baseDir,
+        opts.stageDir,
+        opts.changedPaths,
+        inspector,
+        maxDiffChars,
+        { baseRev: opts.baseRev, anchorRev: opts.anchorRev },
+      );
+    } catch (err) {
+      executionErrors.push(`Diff computation error: ${(err as Error).message}`);
+      diffInfo = {
+        diffText: '',
+        files: opts.changedPaths ? opts.changedPaths.map(normalizeRelPath) : [],
+        diffTruncated: true,
+        omittedFiles: opts.changedPaths
+          ? Array.from(new Set(opts.changedPaths.map(normalizeRelPath)))
+          : [],
+        deletedFiles: [],
+        stageContents: [],
+      };
+    }
+  }
+
+  const normalizedChangedPaths = opts.changedPaths
+    ? Array.from(new Set(opts.changedPaths.map(normalizeRelPath)))
+    : [];
+  const emptyDiffOnChangedPaths =
+    normalizedChangedPaths.length > 0 && diffInfo.diffText.trim() === '';
+  if (emptyDiffOnChangedPaths) {
+    diffInfo.diffTruncated = true;
+    diffInfo.omittedFiles = Array.from(
+      new Set([...diffInfo.omittedFiles, ...normalizedChangedPaths]),
     );
   }
 
@@ -877,7 +1041,13 @@ export async function runTaskFirstCritic(
         llmCallsMade += 1;
         costUsd += s2Resp.cost_usd;
         modelsUsed.add(s2Resp.model);
-        breaker.settle(s2Res.reservationId, s2Resp.cost_usd);
+        const s2Settle = breaker.settle(s2Res.reservationId, s2Resp.cost_usd);
+        if (s2Settle.overshot) {
+          budgetOvershot = true;
+          executionErrors.push(
+            `Cost circuit breaker overshot budget cap during Stage 2 (spent=$${breaker.spentUsd.toFixed(6)} > cap=$${breaker.budgetCapUsd.toFixed(6)})`,
+          );
+        }
 
         const parsedS2 = parseHypothesesResponse(s2Resp.content);
         if (!parsedS2.ok) {
@@ -894,15 +1064,22 @@ export async function runTaskFirstCritic(
     }
   }
 
+  const anyOvershot = budgetOvershot || breaker.overshotCap;
   let completionStatus: Exclude<CriticCompletionStatus, 'disabled'>;
   if (
     stage1Completed &&
     stage2Completed &&
     parseErrors.length === 0 &&
-    executionErrors.length === 0
+    executionErrors.length === 0 &&
+    !emptyDiffOnChangedPaths &&
+    !anyOvershot
   ) {
     completionStatus = 'complete';
-  } else if (budgetRejected && !providerThrew && parseErrors.length === 0) {
+  } else if (
+    (budgetRejected || emptyDiffOnChangedPaths || anyOvershot) &&
+    !providerThrew &&
+    parseErrors.length === 0
+  ) {
     completionStatus = 'incomplete';
   } else {
     completionStatus = 'failed';
@@ -920,7 +1097,8 @@ export async function runTaskFirstCritic(
       stage1SawProbeSummaries: false,
       stage2UsedReadOnlyInspector: true,
       unchangedCallerHits: unchangedCallerMatches.length,
-      costBreakerTripped: breaker.isTripped || !s1Res.granted || (stage1Completed && !s2Granted),
+      costBreakerTripped:
+        breaker.isTripped || !s1Res.granted || (stage1Completed && !s2Granted),
     },
     inspector,
     completionStatus,
@@ -932,7 +1110,18 @@ export async function runTaskFirstCritic(
     diffTruncated: diffInfo.diffTruncated,
     omittedFiles: diffInfo.omittedFiles,
     deletedFiles: diffInfo.deletedFiles,
+    budgetOvershot: anyOvershot,
+    isMock: providerMeta.isMock,
+    providerOrigin: providerMeta.providerOrigin,
   };
+}
+
+export interface ReproRepairResult {
+  repro_script?: CriticHypothesis['repro_script'];
+  costUsd: number;
+  budgetRejected?: boolean;
+  budgetOvershot?: boolean;
+  error?: string;
 }
 
 /**
@@ -945,16 +1134,26 @@ export async function requestReproRepair(opts: {
   errorOutput: string;
   budgetBreaker?: CostCircuitBreaker;
   model?: string;
-}): Promise<{ repro_script?: CriticHypothesis['repro_script']; costUsd: number }> {
-  const est = getEstimatedCallCost(opts.provider);
+  estimatedCallCostUsd?: number;
+}): Promise<ReproRepairResult> {
+  const est = getEstimatedCallCost(opts.provider, opts.estimatedCallCostUsd);
   const res = opts.budgetBreaker
     ? opts.budgetBreaker.reserve(est)
     : { granted: true, reservationId: '', reservedUsd: 0 };
   if (!res.granted) {
-    return { costUsd: 0 };
+    const capMsg = opts.budgetBreaker
+      ? ` (budget_cap=$${opts.budgetBreaker.budgetCapUsd.toFixed(4)})`
+      : '';
+    return {
+      costUsd: 0,
+      budgetRejected: true,
+      error: `Cost circuit breaker rejected repro_repair call${capMsg}`,
+    };
   }
 
   let resp;
+  let budgetOvershot = false;
+  let overshotError: string | undefined;
   try {
     resp = await opts.provider.complete({
       stage: 'repro_repair',
@@ -970,7 +1169,11 @@ export async function requestReproRepair(opts: {
       temperature: 0,
     });
     if (opts.budgetBreaker && res.reservationId) {
-      opts.budgetBreaker.settle(res.reservationId, resp.cost_usd);
+      const settle = opts.budgetBreaker.settle(res.reservationId, resp.cost_usd);
+      if (settle.overshot) {
+        budgetOvershot = true;
+        overshotError = `Cost circuit breaker overshot budget cap during repro_repair (spent=$${opts.budgetBreaker.spentUsd.toFixed(6)} > cap=$${opts.budgetBreaker.budgetCapUsd.toFixed(6)})`;
+      }
     }
   } catch (err) {
     if (opts.budgetBreaker && res.reservationId) {
@@ -999,11 +1202,15 @@ export async function requestReproRepair(opts: {
           ...(typeof rs.filename === 'string' ? { filename: rs.filename } : {}),
         },
         costUsd: resp.cost_usd,
+        ...(budgetOvershot ? { budgetOvershot: true, error: overshotError } : {}),
       };
     }
   } catch {
     // Repair failed to produce valid JSON
   }
 
-  return { costUsd: resp.cost_usd };
+  return {
+    costUsd: resp.cost_usd,
+    ...(budgetOvershot ? { budgetOvershot: true, error: overshotError } : {}),
+  };
 }

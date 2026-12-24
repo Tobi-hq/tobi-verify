@@ -164,10 +164,17 @@ describe('M2 L3 Critic, Read-Only Inspector & Differential Falsification Suite',
     assert.equal(sameFamilyPlan.singleProviderFallback, true);
     assert.equal(sameFamilyPlan.selectedModel, 'claude-sonnet-5.5');
 
-    // With hard_gate witness, same_family can reach auto_promote
+    // With hard_gate witness and production-origin provider, same_family can reach auto_promote (G4 keeps default mock restricted)
     const withWitnessPlan = selectCriticExecutionPlan({
       builderModel: 'claude-opus-4',
-      providers: [new MockCriticProvider({ defaultModel: 'claude-sonnet-5.5', family: 'anthropic' })],
+      providers: [
+        new MockCriticProvider({
+          defaultModel: 'claude-sonnet-5.5',
+          family: 'anthropic',
+          isMock: false,
+          providerOrigin: 'production',
+        }),
+      ],
       hasHardGateWitness: true,
     });
     assert.equal(withWitnessPlan.routingCeiling, 'auto_promote');

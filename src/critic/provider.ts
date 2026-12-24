@@ -1,7 +1,9 @@
 import type {
+  CriticDiversity,
   CriticLLMProvider,
   CriticLLMRequest,
   CriticLLMResponse,
+  CriticProviderOrigin,
   ModelFamily,
   RoutingDecision,
   VerificationTier,
@@ -37,24 +39,34 @@ export function detectModelFamily(modelName?: string): ModelFamily {
 /**
  * Computes the maximum critic spend budget per DESIGN.md Section 5:
  * - fast: $0
- * - standard: <= 15% of builder_cost_usd, capped at $0.15
- * - milestone: <= 25% of builder_cost_usd, capped at $0.50
+ * - standard: <= 15% of builder_cost_usd (or project max_cost_pct_of_builder), capped at $0.15
+ * - milestone: <= 25% of builder_cost_usd (or project max_cost_pct_of_builder), capped at $0.50
+ * Strictly honors `projectMaxCostUsd` and `projectMaxCostPctOfBuilder` (including 0) by taking the minimum across all caps.
  */
 export function computeCriticBudgetCap(
   tier: VerificationTier,
   builderCostUsd?: number,
+  projectMaxCostUsd?: number,
+  projectMaxCostPctOfBuilder?: number,
 ): number {
   if (tier === 'fast') return 0;
-  if (tier === 'standard') {
-    if (builderCostUsd !== undefined && Number.isFinite(builderCostUsd)) {
-      return Math.min(Math.max(0, builderCostUsd) * 0.15, 0.15);
-    }
-    return 0.15;
+  let cap = tier === 'milestone' ? 0.5 : 0.15;
+  if (typeof projectMaxCostUsd === 'number' && Number.isFinite(projectMaxCostUsd)) {
+    cap = Math.min(cap, Math.max(0, projectMaxCostUsd));
   }
-  if (builderCostUsd !== undefined && Number.isFinite(builderCostUsd)) {
-    return Math.min(Math.max(0, builderCostUsd) * 0.25, 0.5);
+  const effectivePct =
+    typeof projectMaxCostPctOfBuilder === 'number' &&
+    Number.isFinite(projectMaxCostPctOfBuilder)
+      ? Math.max(0, projectMaxCostPctOfBuilder) / 100
+      : tier === 'milestone'
+        ? 0.25
+        : 0.15;
+  if (effectivePct === 0) {
+    cap = 0;
+  } else if (builderCostUsd !== undefined && Number.isFinite(builderCostUsd)) {
+    cap = Math.min(cap, Math.max(0, builderCostUsd) * effectivePct);
   }
-  return 0.5;
+  return cap;
 }
 
 /**
@@ -68,6 +80,7 @@ export class CostCircuitBreaker {
   private readonly reservations = new Map<string, number>();
   private seq = 0;
   private tripped = false;
+  private overshot = false;
 
   constructor(budgetCapUsd: number) {
     this.budgetCapUsd = Math.max(0, budgetCapUsd);
@@ -83,6 +96,10 @@ export class CostCircuitBreaker {
 
   get isTripped(): boolean {
     return this.tripped;
+  }
+
+  get overshotCap(): boolean {
+    return this.overshot;
   }
 
   remainingUsd(): number {
@@ -129,7 +146,7 @@ export class CostCircuitBreaker {
   settle(
     reservationId: string,
     actualCostUsd: number,
-  ): { allowed: boolean; tripped: boolean } {
+  ): { allowed: boolean; tripped: boolean; overshot: boolean } {
     const prev = this.reservations.get(reservationId);
     if (prev !== undefined) {
       this.reservations.delete(reservationId);
@@ -138,9 +155,10 @@ export class CostCircuitBreaker {
     this.spent += Math.max(0, actualCostUsd);
     if (this.spent > this.budgetCapUsd + 1e-9) {
       this.tripped = true;
-      return { allowed: false, tripped: true };
+      this.overshot = true;
+      return { allowed: false, tripped: true, overshot: true };
     }
-    return { allowed: true, tripped: false };
+    return { allowed: true, tripped: false, overshot: false };
   }
 
   /**
@@ -154,20 +172,31 @@ export class CostCircuitBreaker {
     }
   }
 
-  record(costUsd: number): { allowed: boolean; tripped: boolean } {
+  record(costUsd: number): { allowed: boolean; tripped: boolean; overshot: boolean } {
     this.spent += Math.max(0, costUsd);
     if (this.spent > this.budgetCapUsd + 1e-9) {
       this.tripped = true;
-      return { allowed: false, tripped: true };
+      this.overshot = true;
+      return { allowed: false, tripped: true, overshot: true };
     }
-    return { allowed: true, tripped: false };
+    return { allowed: true, tripped: false, overshot: false };
   }
+}
+
+export function resolveProviderOrigin(provider: CriticLLMProvider): {
+  isMock: boolean;
+  providerOrigin: CriticProviderOrigin;
+} {
+  const providerOrigin: CriticProviderOrigin =
+    provider.providerOrigin ?? (provider.isMock ? 'mock_sdk' : 'production');
+  const isMock = provider.isMock ?? providerOrigin !== 'production';
+  return { isMock, providerOrigin };
 }
 
 export interface CriticExecutionPlan {
   provider: CriticLLMProvider | null;
   selectedModel: string | null;
-  diversity: 'cross_family' | 'same_family' | 'none';
+  diversity: CriticDiversity;
   routingCeiling: RoutingDecision;
   singleProviderFallback: boolean;
   reason?: string;
@@ -176,10 +205,13 @@ export interface CriticExecutionPlan {
 /**
  * Selects a Critic provider enforcing DESIGN.md Section 5 Single-Provider (1-Key BYOK)
  * Graceful Degradation:
- * - Prefers a cross-family provider when available (`diversity: 'cross_family'`).
- * - When only same-family provider(s) exist, NEVER downgrades to a weak toy model;
- *   keeps the highest-capability provider, sets `diversity: 'same_family'`, and caps
- *   routing at `human_spot_check` unless a `hard_gate` witness is present.
+ * - Prefers a cross-family provider ONLY when both builderModel and critic family are known
+ *   (!== 'other') and belong to distinct families (`diversity: 'cross_family'`).
+ * - When builderModel is omitted or resolves to `'other'`, marks `diversity: 'unknown_builder'`
+ *   and caps routing at `human_spot_check` unless a `hard_gate` witness is present.
+ * - When only same-family provider(s) exist, keeps the highest-capability provider,
+ *   sets `diversity: 'same_family'`, and caps routing at `human_spot_check` unless a
+ *   `hard_gate` witness is present.
  */
 export function selectCriticExecutionPlan(opts: {
   builderModel?: string;
@@ -199,28 +231,55 @@ export function selectCriticExecutionPlan(opts: {
   }
 
   const builderFamily = detectModelFamily(opts.builderModel);
-  const crossFamily = providers.find((p) => {
-    const fam = p.family !== 'other' ? p.family : detectModelFamily(p.defaultModel);
-    return builderFamily !== 'other' ? fam !== builderFamily : fam !== 'other';
-  });
+  const hasKnownBuilder =
+    Boolean(opts.builderModel?.trim()) && builderFamily !== 'other';
+
+  const getProviderFamily = (p: CriticLLMProvider): ModelFamily =>
+    p.family !== 'other' ? p.family : detectModelFamily(p.defaultModel);
+
+  const crossFamily = hasKnownBuilder
+    ? providers.find((p) => {
+        const fam = getProviderFamily(p);
+        return fam !== 'other' && fam !== builderFamily;
+      })
+    : undefined;
 
   if (crossFamily) {
+    const origin = resolveProviderOrigin(crossFamily);
+    const blockedMock = origin.isMock || origin.providerOrigin === 'mock_fixture';
     return {
       provider: crossFamily,
       selectedModel: crossFamily.defaultModel,
       diversity: 'cross_family',
-      routingCeiling: 'auto_promote',
+      routingCeiling: blockedMock ? 'human_spot_check' : 'auto_promote',
       singleProviderFallback: false,
+      ...(blockedMock
+        ? { reason: 'Critic used mock provider; production auto_promote disabled' }
+        : {}),
+    };
+  }
+
+  const primary = providers[0]!;
+  const primaryOrigin = resolveProviderOrigin(primary);
+  const canAutoPromoteWithWitness = Boolean(opts.hasHardGateWitness) && !primaryOrigin.isMock;
+  if (!hasKnownBuilder) {
+    return {
+      provider: primary,
+      selectedModel: primary.defaultModel,
+      diversity: 'unknown_builder',
+      routingCeiling: canAutoPromoteWithWitness ? 'auto_promote' : 'human_spot_check',
+      singleProviderFallback: true,
+      reason:
+        'Builder model family is unknown or omitted; cannot verify cross-family independence',
     };
   }
 
   // Single-provider BYOK fallback: keep primary capable model, enforce same_family ceiling
-  const primary = providers[0]!;
   return {
     provider: primary,
     selectedModel: primary.defaultModel,
     diversity: 'same_family',
-    routingCeiling: opts.hasHardGateWitness ? 'auto_promote' : 'human_spot_check',
+    routingCeiling: canAutoPromoteWithWitness ? 'auto_promote' : 'human_spot_check',
     singleProviderFallback: true,
     reason:
       'Single-provider BYOK fallback: kept full-capability model with Task-first->Diff + executable falsification',
@@ -232,6 +291,8 @@ export interface MockCriticProviderOptions {
   defaultModel?: string;
   family?: ModelFamily;
   costPerCallUsd?: number;
+  isMock?: boolean;
+  providerOrigin?: CriticProviderOrigin;
   handler?: (
     req: CriticLLMRequest,
   ) => Promise<Partial<CriticLLMResponse> | string> | Partial<CriticLLMResponse> | string;
@@ -246,6 +307,8 @@ export class MockCriticProvider implements CriticLLMProvider {
   readonly name: string;
   readonly defaultModel: string;
   readonly family: ModelFamily;
+  readonly isMock: boolean;
+  readonly providerOrigin: CriticProviderOrigin;
   readonly estimatedCostPerCallUsd: number;
   readonly recordedRequests: CriticLLMRequest[] = [];
   private readonly costPerCallUsd: number;
@@ -256,6 +319,9 @@ export class MockCriticProvider implements CriticLLMProvider {
     this.name = opts?.name ?? 'mock-critic';
     this.defaultModel = opts?.defaultModel ?? 'claude-sonnet-5.5';
     this.family = opts?.family ?? detectModelFamily(this.defaultModel);
+    const explicitProd = opts?.isMock === false || opts?.providerOrigin === 'production';
+    this.isMock = opts?.isMock ?? !explicitProd;
+    this.providerOrigin = opts?.providerOrigin ?? (this.isMock ? 'mock_sdk' : 'production');
     this.costPerCallUsd = opts?.costPerCallUsd ?? 0.01;
     this.estimatedCostPerCallUsd = this.costPerCallUsd;
     this.handler = opts?.handler;
@@ -313,6 +379,8 @@ export class HttpCriticProvider implements CriticLLMProvider {
   readonly name: string;
   readonly family: ModelFamily;
   readonly defaultModel: string;
+  readonly isMock = false;
+  readonly providerOrigin: CriticProviderOrigin = 'production';
   readonly estimatedCostPerCallUsd: number;
   private readonly apiKey?: string;
   private readonly baseUrl: string;

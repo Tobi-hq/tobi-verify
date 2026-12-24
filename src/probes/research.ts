@@ -7,6 +7,8 @@ import type {
 } from '../types/index.js';
 import {
   buildMissingInputDomainResult,
+  canonicalizePath,
+  deduplicateDomainInputPaths,
   discoverDomainWorkspaceFiles,
 } from './domain-packs.js';
 
@@ -93,11 +95,16 @@ function loadPayload(input: DomainProbeInput): ResearchProbePayload {
   const subjective_notes = [...(data.subjective_notes ?? [])];
 
   const ws = input.workspace_dir;
+  const loadedCanonicalJson = new Set<string>();
   if (data.fetch_log_path && !fetch_log) {
-    fetch_log = readJsonIfExists<ResearchFetchLogEntry[]>(resolve(ws, data.fetch_log_path)) ?? undefined;
+    const canonFetch = canonicalizePath(resolve(ws, data.fetch_log_path));
+    loadedCanonicalJson.add(canonFetch);
+    fetch_log = readJsonIfExists<ResearchFetchLogEntry[]>(canonFetch) ?? undefined;
   }
   if (data.registry_path && !registry) {
-    registry = readJsonIfExists<ResearchRegistryEntry[]>(resolve(ws, data.registry_path)) ?? undefined;
+    const canonReg = canonicalizePath(resolve(ws, data.registry_path));
+    loadedCanonicalJson.add(canonReg);
+    registry = readJsonIfExists<ResearchRegistryEntry[]>(canonReg) ?? undefined;
   }
 
   const explicitFiles = [
@@ -122,12 +129,14 @@ function loadPayload(input: DomainProbeInput): ResearchProbePayload {
         ],
       });
 
-  for (const rel of candidateFiles) {
-    const full = resolve(ws, rel);
-    if (!existsSync(full)) continue;
-    const lower = rel.toLowerCase();
+  const dedupedCandidates = deduplicateDomainInputPaths(ws, candidateFiles);
+
+  for (const entry of dedupedCandidates) {
+    if (loadedCanonicalJson.has(entry.canonicalPath)) continue;
+    if (!existsSync(entry.canonicalPath)) continue;
+    const lower = entry.canonicalPath.toLowerCase();
     if (lower.endsWith('.json')) {
-      const parsed = readJsonIfExists<unknown>(full);
+      const parsed = readJsonIfExists<unknown>(entry.canonicalPath);
       if (Array.isArray(parsed)) {
         if (!fetch_log && (lower.includes('fetch') || lower.includes('retrieval'))) {
           fetch_log = parsed as ResearchFetchLogEntry[];
@@ -144,7 +153,7 @@ function loadPayload(input: DomainProbeInput): ResearchProbePayload {
       }
     } else if (lower.endsWith('.md') || hasExplicitInput) {
       if (!report_text) {
-        report_text = readFileSync(full, 'utf8');
+        report_text = readFileSync(entry.canonicalPath, 'utf8');
       }
     }
   }

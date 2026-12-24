@@ -17,7 +17,7 @@ import {
 import { MockCriticProvider, runL3CriticPipeline } from '../../dist/critic/index.js';
 import { generatePhaseAHoldouts } from '../../dist/holdout/index.js';
 import { runVerification } from '../../dist/pipeline/index.js';
-import { probeSandboxDriver } from '../../dist/sandbox/index.js';
+import { probeSandboxDriver, resolveEffectiveSandboxDriver, SandboxUnavailableError } from '../../dist/sandbox/index.js';
 import { initProject } from '../../dist/storage/index.js';
 import type { EvidenceBundle, HumanResolutionRecord } from '../../dist/types/index.js';
 
@@ -174,10 +174,69 @@ describe('Audit Regressions: P2 Cost, Holdouts, Driver Consistency, CLI Critic, 
     assert.equal(outMissing.bundle.routing, 'human_required');
   });
 
-  it('#18 (P2): on macOS with live Seatbelt, --allow-unsandboxed uses AND records macos-seatbelt consistently in EvidenceBundle.sandbox_driver and probe logs', async () => {
+  it('#18 (P2 / R17): resolveEffectiveSandboxDriver works across darwin/linux/win32 and live OS sandbox integration matches host capability', async () => {
+    // R17: Platform-independent unit coverage across darwin, linux, and win32
+    const darwinAvail = await resolveEffectiveSandboxDriver({
+      platform: 'darwin',
+      allowUnsandboxed: true,
+      probe: { platform: 'darwin', preferredDriver: 'macos-seatbelt', available: true },
+    });
+    assert.equal(darwinAvail.driver, 'macos-seatbelt');
+
+    const linuxAvail = await resolveEffectiveSandboxDriver({
+      platform: 'linux',
+      allowUnsandboxed: true,
+      probe: { platform: 'linux', preferredDriver: 'linux-bwrap', available: true },
+    });
+    assert.equal(linuxAvail.driver, 'linux-bwrap');
+
+    const linuxUnavailableFallback = await resolveEffectiveSandboxDriver({
+      platform: 'linux',
+      allowUnsandboxed: true,
+      probe: {
+        platform: 'linux',
+        preferredDriver: 'linux-bwrap',
+        available: false,
+        reason: 'bwrap unavailable',
+      },
+    });
+    assert.equal(linuxUnavailableFallback.driver, 'unsandboxed-dev');
+
+    await assert.rejects(
+      () =>
+        resolveEffectiveSandboxDriver({
+          platform: 'win32',
+          allowUnsandboxed: false,
+          probe: {
+            platform: 'win32',
+            preferredDriver: 'win32-appcontainer-jobobject',
+            available: false,
+            reason: 'not integrated',
+          },
+        }),
+      (err: unknown) => err instanceof SandboxUnavailableError,
+    );
+
+    const winFallback = await resolveEffectiveSandboxDriver({
+      platform: 'win32',
+      allowUnsandboxed: true,
+      probe: {
+        platform: 'win32',
+        preferredDriver: 'win32-appcontainer-jobobject',
+        available: false,
+        reason: 'not integrated',
+      },
+    });
+    assert.equal(winFallback.driver, 'unsandboxed-dev');
+
+    // Live host integration: select expected driver from actual host platform + probe availability
     const probe = await probeSandboxDriver();
-    assert.equal(process.platform, 'darwin');
-    assert.equal(probe.available, true, 'Expected live macos-seatbelt in test environment');
+    const expectedDriver =
+      process.platform === 'darwin' && probe.available
+        ? 'macos-seatbelt'
+        : process.platform === 'linux' && probe.available
+          ? 'linux-bwrap'
+          : 'unsandboxed-dev';
 
     const root = await makeTempDir('tobi-audit-18-');
     const projectDir = path.join(root, 'project');
@@ -229,7 +288,7 @@ describe('Audit Regressions: P2 Cost, Holdouts, Driver Consistency, CLI Critic, 
     );
     assert.equal(runRes.exitCode, 0, runRes.stderr || runRes.stdout);
     const parsed = JSON.parse(runRes.stdout) as { bundle: EvidenceBundle };
-    assert.equal(parsed.bundle.sandbox_driver, 'macos-seatbelt');
+    assert.equal(parsed.bundle.sandbox_driver, expectedDriver);
 
     const echoProbe = parsed.bundle.probes.find((p) => p.id === 'witness:echo');
     assert.ok(echoProbe);
@@ -237,7 +296,7 @@ describe('Audit Regressions: P2 Cost, Holdouts, Driver Consistency, CLI Critic, 
     const { getBundleShardDir } = await import('../../dist/storage/index.js');
     const logPath = path.join(getBundleShardDir(projectDir, parsed.bundle.id), echoProbe.log_artifact);
     const logText = await fs.readFile(logPath, 'utf8');
-    assert.match(logText, /Driver:\s*macos-seatbelt/);
+    assert.match(logText, new RegExp(`Driver:\\s*${expectedDriver}`));
   });
 
   it('#19 (P2): CLI run --tier standard with --critic-mock-fixture runs L3 Critic; without provider clearly degrades (incomplete + human_required + degradationNotice)', async () => {
@@ -297,7 +356,7 @@ describe('Audit Regressions: P2 Cost, Holdouts, Driver Consistency, CLI Critic, 
       'CLI must emit explicit degradationNotice when standard tier has no provider',
     );
 
-    // 2. With --critic-mock-fixture -> actually runs L3 Critic (2 LLM calls, L3_FALSIFICATION_CLEAN, auto_promote)
+    // 2. With --critic-mock-fixture -> actually runs L3 Critic Stage 1 & 2, marks is_mock/mock_fixture, and caps routing away from auto_promote (R08)
     const fixturePath = path.join(root, 'critic-fixture.json');
     await fs.writeFile(
       fixturePath,
@@ -345,8 +404,11 @@ describe('Audit Regressions: P2 Cost, Holdouts, Driver Consistency, CLI Critic, 
     assert.equal(withProvJson.bundle.critic.enabled, true);
     assert.equal(withProvJson.bundle.critic.completion_status, 'complete');
     assert.equal(withProvJson.bundle.critic.llm_calls_made, 2);
+    assert.equal(withProvJson.bundle.critic.is_mock, true);
+    assert.equal(withProvJson.bundle.critic.provider_origin, 'mock_fixture');
     assert.equal(withProvJson.bundle.evidence_level, 'L3_FALSIFICATION_CLEAN');
-    assert.equal(withProvJson.bundle.routing, 'auto_promote');
+    assert.notEqual(withProvJson.bundle.routing, 'auto_promote');
+    assert.equal(withProvJson.bundle.routing, 'human_spot_check');
   });
 
   it('#20 (P2): ACH synthesized templates without pass(head_rev) && fail(mutant) are marked candidate (verified=false) and keep mutant SURVIVED', async () => {

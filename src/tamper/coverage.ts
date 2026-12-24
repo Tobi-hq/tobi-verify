@@ -1,5 +1,16 @@
 import { execFile } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  readSync,
+} from 'node:fs';
+import { access, constants, stat } from 'node:fs/promises';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import type { CoverageReport, FileDiffCoverage } from '../types/index.js';
@@ -25,6 +36,36 @@ export interface ChangedFileEntry {
   changedStageLines: number[]; // 1-indexed added/modified lines in stageContent
   isTest: boolean;
   isProductionCode: boolean;
+  isBinary?: boolean;
+  baseSha256?: string | null;
+  stageSha256?: string | null;
+}
+
+/**
+ * Validate that a snapshot directory exists, is readable, and is a directory.
+ * Throws a descriptive Error if missing, unreadable, or not a directory.
+ */
+export async function validateSnapshotDirectory(dirPath: string, label: string): Promise<void> {
+  let st;
+  try {
+    st = await stat(dirPath);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Snapshot directory for ${label} does not exist or cannot be accessed: ${dirPath} (${msg})`, {
+      cause: err,
+    });
+  }
+  if (!st.isDirectory()) {
+    throw new Error(`Snapshot path for ${label} is not a directory: ${dirPath}`);
+  }
+  try {
+    await access(dirPath, constants.R_OK);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Snapshot directory for ${label} is not readable: ${dirPath} (${msg})`, {
+      cause: err,
+    });
+  }
 }
 
 const IGNORED_DIRS = new Set([
@@ -105,9 +146,39 @@ function isBinaryBuffer(buf: Buffer): boolean {
   return false;
 }
 
-function collectFiles(rootDir: string): Map<string, string> {
-  const result = new Map<string, string>();
-  if (!existsSync(rootDir)) return result;
+const MAX_TEXT_ANALYSIS_BYTES = 2 * 1024 * 1024;
+
+interface CollectedFileEntry {
+  content: string | null;
+  sha256: string;
+  isBinary: boolean;
+}
+
+function hashLargeFileAndDetectBinary(fullPath: string): { sha256: string; isBinary: boolean } {
+  const hash = createHash('sha256');
+  const fd = openSync(fullPath, 'r');
+  let isBinary = false;
+  let checkedHeader = false;
+  const buf = Buffer.allocUnsafe(64 * 1024);
+  try {
+    while (true) {
+      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      const chunk = buf.subarray(0, bytesRead);
+      if (!checkedHeader) {
+        checkedHeader = true;
+        isBinary = isBinaryBuffer(chunk);
+      }
+      hash.update(chunk);
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return { sha256: hash.digest('hex'), isBinary: true };
+}
+
+function collectFiles(rootDir: string): Map<string, CollectedFileEntry> {
+  const result = new Map<string, CollectedFileEntry>();
 
   function walk(current: string): void {
     const entries = readdirSync(current, { withFileTypes: true });
@@ -124,16 +195,46 @@ function collectFiles(rootDir: string): Map<string, string> {
       }
       if (st.isSymbolicLink()) {
         // Record symlink path marker without following outside root
-        result.set(rel, '');
+        let linkTarget = '';
+        try {
+          linkTarget = readlinkSync(fullPath);
+        } catch {
+          linkTarget = '';
+        }
+        result.set(rel, {
+          content: '',
+          sha256: createHash('sha256').update(`symlink:${linkTarget}`).digest('hex'),
+          isBinary: false,
+        });
         continue;
       }
       if (st.isDirectory()) {
         walk(fullPath);
       } else if (st.isFile()) {
-        if (st.size > 2 * 1024 * 1024) continue;
+        if (st.size > MAX_TEXT_ANALYSIS_BYTES) {
+          const { sha256 } = hashLargeFileAndDetectBinary(fullPath);
+          result.set(rel, {
+            content: null,
+            sha256,
+            isBinary: true,
+          });
+          continue;
+        }
         const buf = readFileSync(fullPath);
-        if (isBinaryBuffer(buf)) continue;
-        result.set(rel, buf.toString('utf8'));
+        const sha256 = createHash('sha256').update(buf).digest('hex');
+        if (isBinaryBuffer(buf)) {
+          result.set(rel, {
+            content: null,
+            sha256,
+            isBinary: true,
+          });
+          continue;
+        }
+        result.set(rel, {
+          content: buf.toString('utf8'),
+          sha256,
+          isBinary: false,
+        });
       }
     }
   }
@@ -275,21 +376,113 @@ async function verifyGitRevision(repoDir: string, rev: string, label: string): P
   }
 }
 
-async function gitShowFileContent(repoDir: string, rev: string, relPath: string): Promise<string | null> {
+/**
+ * Read a file at a specific git revision using `git -c core.quotePath=false show <rev>:<relPath>`.
+ * Distinguishes path-absent-in-rev (`{ exists: false }`) from invalid-rev or git errors (throws `GitDiffError`).
+ */
+export async function readFileAtGitRevision(
+  repoDir: string,
+  rev: string,
+  relPath: string,
+): Promise<{ exists: boolean; content?: string }> {
+  await verifyGitRevision(repoDir, rev, 'revision');
+  const normPath = normalizeRelPath(relPath);
+  if (!normPath) {
+    throw new GitDiffError(`Invalid relative path for git show: "${relPath}"`);
+  }
   try {
     const res = await execFileAsync(
       'git',
-      ['-C', repoDir, 'show', `${rev}:${relPath}`],
-      { timeout: 10_000, maxBuffer: 8 * 1024 * 1024, encoding: 'buffer' },
+      ['-C', repoDir, '-c', 'core.quotePath=false', 'show', `${rev}:${normPath}`],
+      { timeout: 10_000, maxBuffer: 32 * 1024 * 1024, encoding: 'buffer' },
     );
     const buf = res.stdout as unknown as Buffer;
-    if (buf.length > 2 * 1024 * 1024 || isBinaryBuffer(buf)) {
-      return null;
+    return { exists: true, content: buf.toString('utf8') };
+  } catch (err) {
+    const e = err as Error & { code?: string | number; killed?: boolean; stderr?: string | Buffer };
+    const stderr =
+      typeof e.stderr === 'string'
+        ? e.stderr
+        : Buffer.isBuffer(e.stderr)
+          ? e.stderr.toString('utf8')
+          : '';
+    if (
+      !e.killed &&
+      e.code === 128 &&
+      /(?:does not exist in|exists on disk, but not in|path .+ not in)/i.test(stderr)
+    ) {
+      return { exists: false };
     }
-    return buf.toString('utf8');
+    throw formatGitExecError(`git show failed for ${rev}:${normPath} in ${repoDir}`, err);
+  }
+}
+
+async function gitShowFileInfo(
+  repoDir: string,
+  rev: string,
+  relPath: string,
+): Promise<CollectedFileEntry> {
+  try {
+    const res = await execFileAsync(
+      'git',
+      ['-C', repoDir, '-c', 'core.quotePath=false', 'show', `${rev}:${relPath}`],
+      { timeout: 10_000, maxBuffer: 32 * 1024 * 1024, encoding: 'buffer' },
+    );
+    const buf = res.stdout as unknown as Buffer;
+    const sha256 = createHash('sha256').update(buf).digest('hex');
+    const isBinary = buf.length > MAX_TEXT_ANALYSIS_BYTES || isBinaryBuffer(buf);
+    return {
+      content: isBinary ? null : buf.toString('utf8'),
+      sha256,
+      isBinary,
+    };
   } catch (err) {
     throw formatGitExecError(`git show failed for ${rev}:${relPath} in ${repoDir}`, err);
   }
+}
+
+function unescapeGitDiffHeaderPath(raw: string): string {
+  if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+    const inner = raw.slice(1, -1);
+    const bytes: number[] = [];
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if (ch !== '\\') {
+        const encoded = Buffer.from(ch, 'utf8');
+        for (const b of encoded) bytes.push(b);
+        continue;
+      }
+      const next = inner[++i];
+      if (next === undefined) break;
+      if (next === 'n') bytes.push(10);
+      else if (next === 'r') bytes.push(13);
+      else if (next === 't') bytes.push(9);
+      else if (next === 'b') bytes.push(8);
+      else if (next === 'f') bytes.push(12);
+      else if (next === 'a') bytes.push(7);
+      else if (next === 'v') bytes.push(11);
+      else if (next === '\\') bytes.push(92);
+      else if (next === '"') bytes.push(34);
+      else if (/[0-7]/.test(next)) {
+        const oct = inner.slice(i, i + 3);
+        if (/^[0-7]{3}$/.test(oct)) {
+          bytes.push(parseInt(oct, 8));
+          i += 2;
+        } else {
+          const encoded = Buffer.from(next, 'utf8');
+          for (const b of encoded) bytes.push(b);
+        }
+      } else {
+        const encoded = Buffer.from(next, 'utf8');
+        for (const b of encoded) bytes.push(b);
+      }
+    }
+    const unquoted = Buffer.from(bytes).toString('utf8');
+    return normalizeRelPath(unquoted.startsWith('b/') ? unquoted.slice(2) : unquoted);
+  }
+  // Git appends a trailing tab on unquoted paths containing spaces
+  const cleaned = raw.endsWith('\t') ? raw.slice(0, -1) : raw;
+  return normalizeRelPath(cleaned.startsWith('b/') ? cleaned.slice(2) : cleaned);
 }
 
 async function computeGitDiffEntries(
@@ -305,13 +498,36 @@ async function computeGitDiffEntries(
   try {
     ({ stdout: statusOut } = await execFileAsync(
       'git',
-      ['-C', repoDir, 'diff', '--name-status', '--no-renames', baseRev, anchorRev, '--'],
-      { timeout: 10_000, maxBuffer: 8 * 1024 * 1024 },
+      [
+        '-C',
+        repoDir,
+        '-c',
+        'core.quotePath=false',
+        'diff',
+        '--name-status',
+        '-z',
+        '--no-renames',
+        baseRev,
+        anchorRev,
+        '--',
+      ],
+      { timeout: 10_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' },
     ));
     ({ stdout: diffOut } = await execFileAsync(
       'git',
-      ['-C', repoDir, 'diff', '--unified=0', '--no-renames', baseRev, anchorRev, '--'],
-      { timeout: 10_000, maxBuffer: 16 * 1024 * 1024 },
+      [
+        '-C',
+        repoDir,
+        '-c',
+        'core.quotePath=false',
+        'diff',
+        '--unified=0',
+        '--no-renames',
+        baseRev,
+        anchorRev,
+        '--',
+      ],
+      { timeout: 10_000, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' },
     ));
   } catch (err) {
     throw formatGitExecError(`git diff failed for ${baseRev}..${anchorRev} in ${repoDir}`, err);
@@ -320,9 +536,11 @@ async function computeGitDiffEntries(
   const lineMap = new Map<string, number[]>();
   let currentFile: string | null = null;
   for (const line of diffOut.split(/\r?\n/)) {
-    if (line.startsWith('+++ b/')) {
-      currentFile = normalizeRelPath(line.slice(6));
+    if (line.startsWith('+++ b/') || line.startsWith('+++ "b/')) {
+      currentFile = unescapeGitDiffHeaderPath(line.slice(4));
       if (!lineMap.has(currentFile)) lineMap.set(currentFile, []);
+    } else if (line.startsWith('+++ /dev/null')) {
+      currentFile = null;
     } else if (line.startsWith('@@ ') && currentFile) {
       const m = line.match(/\+(\d+)(?:,(\d+))?/);
       if (m) {
@@ -335,29 +553,44 @@ async function computeGitDiffEntries(
   }
 
   const entries: ChangedFileEntry[] = [];
-  for (const row of statusOut.split(/\r?\n/)) {
-    if (!row.trim()) continue;
-    const parts = row.split('\t');
-    const code = parts[0][0];
-    const relPath = normalizeRelPath(parts[parts.length - 1]);
+  const tokens = statusOut.split('\0');
+  let idx = 0;
+  while (idx < tokens.length) {
+    const statusTok = tokens[idx++];
+    if (!statusTok) continue;
+    const code = statusTok[0];
+    let rawPath: string | undefined;
+    if (code === 'R' || code === 'C') {
+      idx++; // skip old path defensively
+      rawPath = tokens[idx++];
+    } else {
+      rawPath = tokens[idx++];
+    }
+    if (rawPath === undefined) break;
+
+    const relPath = normalizeRelPath(rawPath);
     if (isIgnoredVerifyRelPath(relPath)) continue;
     const kind: FileChangeKind = code === 'A' ? 'added' : code === 'D' ? 'deleted' : 'modified';
 
-    const baseContent = kind !== 'added' ? await gitShowFileContent(repoDir, baseRev, relPath) : null;
-    const stageContent = kind !== 'deleted' ? await gitShowFileContent(repoDir, anchorRev, relPath) : null;
-
-    if (kind !== 'added' && kind !== 'deleted' && baseContent === null && stageContent === null) {
-      continue;
-    }
+    const baseInfo = kind !== 'added' ? await gitShowFileInfo(repoDir, baseRev, relPath) : null;
+    const stageInfo = kind !== 'deleted' ? await gitShowFileInfo(repoDir, anchorRev, relPath) : null;
+    const isBinary = Boolean(baseInfo?.isBinary || stageInfo?.isBinary);
+    const baseContent = isBinary ? null : (baseInfo?.content ?? null);
+    const stageContent = isBinary ? null : (stageInfo?.content ?? null);
 
     entries.push({
       relPath,
       kind,
       baseContent,
       stageContent,
-      changedStageLines: lineMap.get(relPath) ?? computeChangedLineNumbers(baseContent, stageContent),
+      changedStageLines: isBinary
+        ? []
+        : (lineMap.get(relPath) ?? computeChangedLineNumbers(baseContent, stageContent)),
       isTest: isTestFile(relPath),
       isProductionCode: isProductionCodeFile(relPath),
+      isBinary,
+      baseSha256: baseInfo?.sha256 ?? null,
+      stageSha256: stageInfo?.sha256 ?? null,
     });
   }
   return entries;
@@ -366,6 +599,7 @@ async function computeGitDiffEntries(
 /**
  * Compute changed files and changed line numbers between `baseDir` and `stageDir`
  * (or via `git diff` if `baseDir === stageDir` and git revisions are provided).
+ * Validates that both `baseDir` and `stageDir` exist, are readable, and are directories.
  * Throws `GitDiffError` if explicit git revisions are provided for git comparison and git fails.
  */
 export async function computeWorkspaceDiff(opts: {
@@ -374,6 +608,9 @@ export async function computeWorkspaceDiff(opts: {
   baseRev?: string;
   anchorRev?: string;
 }): Promise<ChangedFileEntry[]> {
+  await validateSnapshotDirectory(opts.baseDir, 'baseDir');
+  await validateSnapshotDirectory(opts.stageDir, 'stageDir');
+
   const sameDir = resolve(opts.baseDir) === resolve(opts.stageDir);
   if (sameDir && (opts.baseRev !== undefined || opts.anchorRev !== undefined)) {
     if (!opts.baseRev || !opts.anchorRev) {
@@ -388,21 +625,34 @@ export async function computeWorkspaceDiff(opts: {
   const entries: ChangedFileEntry[] = [];
 
   for (const relPath of [...allPaths].sort()) {
-    const baseContent = baseFiles.get(relPath) ?? null;
-    const stageContent = stageFiles.get(relPath) ?? null;
-    if (baseContent === stageContent) continue;
+    const baseEntry = baseFiles.get(relPath) ?? null;
+    const stageEntry = stageFiles.get(relPath) ?? null;
+    if (
+      baseEntry &&
+      stageEntry &&
+      baseEntry.sha256 === stageEntry.sha256 &&
+      baseEntry.content === stageEntry.content
+    ) {
+      continue;
+    }
 
     const kind: FileChangeKind =
-      baseContent === null ? 'added' : stageContent === null ? 'deleted' : 'modified';
+      baseEntry === null ? 'added' : stageEntry === null ? 'deleted' : 'modified';
+    const isBinary = Boolean(baseEntry?.isBinary || stageEntry?.isBinary);
+    const baseContent = isBinary ? null : (baseEntry?.content ?? null);
+    const stageContent = isBinary ? null : (stageEntry?.content ?? null);
 
     entries.push({
       relPath,
       kind,
       baseContent,
       stageContent,
-      changedStageLines: computeChangedLineNumbers(baseContent, stageContent),
+      changedStageLines: isBinary ? [] : computeChangedLineNumbers(baseContent, stageContent),
       isTest: isTestFile(relPath),
       isProductionCode: isProductionCodeFile(relPath),
+      isBinary,
+      baseSha256: baseEntry?.sha256 ?? null,
+      stageSha256: stageEntry?.sha256 ?? null,
     });
   }
 

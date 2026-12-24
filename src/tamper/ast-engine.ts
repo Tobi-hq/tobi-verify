@@ -41,6 +41,10 @@ export interface AssertionInfo {
   kind: string;
   wrappedInSwallowTry: boolean;
   tolerance?: AssertionTolerance;
+  expression?: string;
+  callees?: string[];
+  symbols?: string[];
+  literals?: string[];
 }
 
 export interface TableTestInfo {
@@ -504,6 +508,47 @@ function isExportedTsNode(node: ts.Node): boolean {
   return Boolean(mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
 }
 
+function extractTsAssertionSignature(sf: ts.SourceFile, root: ts.CallExpression): {
+  expression: string;
+  callees: string[];
+  symbols: string[];
+  literals: string[];
+} {
+  const callees = new Set<string>();
+  const symbols = new Set<string>();
+  const literals = new Set<string>();
+  const outerMethod = ts.isPropertyAccessExpression(root.expression) ? root.expression.name.text : '';
+
+  function walk(n: ts.Node): void {
+    if (ts.isCallExpression(n)) {
+      if (n !== root) {
+        const cname = getMemberChainName(n.expression);
+        if (cname && cname !== 'expect' && cname !== 'assert' && cname !== 'assert.strict') {
+          callees.add(cname);
+          const short = cname.split('.').pop();
+          if (short) callees.add(short);
+        }
+      }
+    } else if (ts.isIdentifier(n)) {
+      if (n.text !== outerMethod && n.text !== 'expect' && n.text !== 'assert') {
+        symbols.add(n.text);
+      }
+    } else if (ts.isStringLiteralLike(n)) {
+      literals.add(JSON.stringify(n.text));
+    } else if (ts.isNumericLiteral(n)) {
+      literals.add(n.text);
+    }
+    ts.forEachChild(n, walk);
+  }
+  walk(root);
+  return {
+    expression: root.getText(sf).replace(/\s+/g, ' ').trim(),
+    callees: [...callees],
+    symbols: [...symbols],
+    literals: [...literals],
+  };
+}
+
 function analyzeTypeScriptAst(filePath: string, content: string, language: SupportedLanguage): FileAstAnalysis {
   const sf = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, true, getTsScriptKind(filePath));
   const assertions: AssertionInfo[] = [];
@@ -756,6 +801,7 @@ function analyzeTypeScriptAst(filePath: string, content: string, language: Suppo
               strictness: swallowTryDepth > 0 ? 'weak' : 'strict',
               kind: `${rootName}.${method}`,
               wrappedInSwallowTry: swallowTryDepth > 0,
+              ...extractTsAssertionSignature(sf, node),
             });
           } else if (WEAK_TS_ASSERT_METHODS.has(method)) {
             const arg0 = args[0];
@@ -766,6 +812,7 @@ function analyzeTypeScriptAst(filePath: string, content: string, language: Suppo
               strictness: swallowTryDepth > 0 ? 'weak' : strictInsideOk ? 'strict' : 'weak',
               kind: `${rootName}.${method}`,
               wrappedInSwallowTry: swallowTryDepth > 0,
+              ...extractTsAssertionSignature(sf, node),
             });
           } else if (method === 'toBeCloseTo') {
             const numDigits =
@@ -778,6 +825,7 @@ function analyzeTypeScriptAst(filePath: string, content: string, language: Suppo
               kind: `${rootName}.toBeCloseTo`,
               wrappedInSwallowTry: swallowTryDepth > 0,
               tolerance: { atol: tol },
+              ...extractTsAssertionSignature(sf, node),
             });
           }
         }
@@ -790,6 +838,7 @@ function analyzeTypeScriptAst(filePath: string, content: string, language: Suppo
           strictness: swallowTryDepth > 0 ? 'weak' : strict ? 'strict' : 'weak',
           kind: 'assert',
           wrappedInSwallowTry: swallowTryDepth > 0,
+          ...extractTsAssertionSignature(sf, node),
         });
       }
     }
@@ -928,6 +977,48 @@ def has_assert_in_body(stmts):
                 return True
     return False
 
+def extract_sig(root_node, outer_call_node=None):
+    callees = []
+    symbols = []
+    literals = []
+    seen_c = set()
+    seen_s = set()
+    seen_l = set()
+    for n in ast.walk(root_node):
+        if isinstance(n, ast.Call) and n is not outer_call_node:
+            cname = get_name(n.func)
+            if cname:
+                for cand in (cname, cname.split(".")[-1]):
+                    if cand and cand not in seen_c:
+                        seen_c.add(cand)
+                        callees.append(cand)
+        elif isinstance(n, ast.Name):
+            if n.id not in seen_s:
+                seen_s.add(n.id)
+                symbols.append(n.id)
+        elif isinstance(n, ast.Attribute):
+            if n.attr not in seen_s:
+                seen_s.add(n.attr)
+                symbols.append(n.attr)
+        elif isinstance(n, ast.Constant):
+            if isinstance(n.value, str):
+                lit = json.dumps(n.value)
+                if lit not in seen_l:
+                    seen_l.add(lit)
+                    literals.append(lit)
+            elif isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+                lit = str(n.value)
+                if lit not in seen_l:
+                    seen_l.add(lit)
+                    literals.append(lit)
+    expr = " ".join(get_src_seg(root_node).split())
+    return {
+        "expression": expr,
+        "callees": callees,
+        "symbols": symbols,
+        "literals": literals,
+    }
+
 STRICT_CMP = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn)
 STRICT_PY_METHODS = {
     "assertEqual", "assertNotEqual", "assertDictEqual", "assertListEqual",
@@ -1052,7 +1143,8 @@ class Visitor(ast.NodeVisitor):
             "strictness": "weak" if (self.swallow_try_depth > 0 or not strict) else "strict",
             "kind": "assert",
             "wrappedInSwallowTry": self.swallow_try_depth > 0,
-            **({"tolerance": tol} if tol else {})
+            **({"tolerance": tol} if tol else {}),
+            **extract_sig(node)
         })
         self.generic_visit(node)
 
@@ -1076,7 +1168,8 @@ class Visitor(ast.NodeVisitor):
                 "strictness": "weak" if self.swallow_try_depth > 0 else "strict",
                 "kind": cname,
                 "wrappedInSwallowTry": self.swallow_try_depth > 0,
-                **({"tolerance": tol} if tol else {})
+                **({"tolerance": tol} if tol else {}),
+                **extract_sig(node, node)
             })
         elif last in WEAK_PY_METHODS or cname in ("pytest.approx",):
             strict = False
@@ -1088,7 +1181,8 @@ class Visitor(ast.NodeVisitor):
                 "strictness": "weak" if (self.swallow_try_depth > 0 or not strict) else "strict",
                 "kind": cname,
                 "wrappedInSwallowTry": self.swallow_try_depth > 0,
-                **({"tolerance": tol} if tol else {})
+                **({"tolerance": tol} if tol else {}),
+                **extract_sig(node, node)
             })
 
         if cname in ("pytest.skip", "self.skipTest"):
@@ -1244,6 +1338,10 @@ type AssertionInfo struct {
 	Kind                string        ` + "`json:\"kind\"`" + `
 	WrappedInSwallowTry bool          ` + "`json:\"wrappedInSwallowTry\"`" + `
 	Tolerance           *AssertionTol ` + "`json:\"tolerance,omitempty\"`" + `
+	Expression          string        ` + "`json:\"expression,omitempty\"`" + `
+	Callees             []string      ` + "`json:\"callees,omitempty\"`" + `
+	Symbols             []string      ` + "`json:\"symbols,omitempty\"`" + `
+	Literals            []string      ` + "`json:\"literals,omitempty\"`" + `
 }
 
 type TableTestInfo struct {
@@ -1496,6 +1594,43 @@ func main() {
 	_ = json.NewEncoder(os.Stdout).Encode(out)
 }
 
+func extractGoSig(fset *token.FileSet, root ast.Node, outerCall *ast.CallExpr) (string, []string, []string, []string) {
+	callees := []string{}
+	symbols := []string{}
+	literals := []string{}
+	seenC := map[string]bool{}
+	seenS := map[string]bool{}
+	seenL := map[string]bool{}
+	ast.Inspect(root, func(n ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch v := n.(type) {
+		case *ast.CallExpr:
+			if v != outerCall {
+				cn := render(fset, v.Fun)
+				if cn != "" && !seenC[cn] {
+					seenC[cn] = true
+					callees = append(callees, cn)
+				}
+			}
+		case *ast.Ident:
+			if v.Name != "" && !seenS[v.Name] {
+				seenS[v.Name] = true
+				symbols = append(symbols, v.Name)
+			}
+		case *ast.BasicLit:
+			if v.Value != "" && !seenL[v.Value] {
+				seenL[v.Value] = true
+				literals = append(literals, v.Value)
+			}
+		}
+		return true
+	})
+	expr := strings.Join(strings.Fields(render(fset, root)), " ")
+	return expr, callees, symbols, literals
+}
+
 func inspectBody(fset *token.FileSet, funcName string, root ast.Node, out *Output) {
 	strictMethods := map[string]bool{
 		"Equal": true, "EqualValues": true, "Exactly": true, "JSONEq": true,
@@ -1567,13 +1702,16 @@ func inspectBody(fset *token.FileSet, funcName string, root ast.Node, out *Outpu
 						strict = false
 					}
 					kind := "std_if_check"
+					expr, callees, symbols, literals := extractGoSig(fset, x.Cond, nil)
 					if strict {
 						out.Assertions = append(out.Assertions, AssertionInfo{
 							Line: fset.Position(x.Pos()).Line, FuncName: funcName, Strictness: "strict", Kind: kind,
+							Expression: expr, Callees: callees, Symbols: symbols, Literals: literals,
 						})
 					} else {
 						out.Assertions = append(out.Assertions, AssertionInfo{
 							Line: fset.Position(x.Pos()).Line, FuncName: funcName, Strictness: "weak", Kind: kind,
+							Expression: expr, Callees: callees, Symbols: symbols, Literals: literals,
 						})
 					}
 				}
@@ -1585,8 +1723,10 @@ func inspectBody(fset *token.FileSet, funcName string, root ast.Node, out *Outpu
 					if !strict {
 						s = "weak"
 					}
+					expr, callees, symbols, literals := extractGoSig(fset, x.Cond, nil)
 					out.Assertions = append(out.Assertions, AssertionInfo{
 						Line: fset.Position(x.Pos()).Line, FuncName: funcName, Strictness: s, Kind: "std_if_check",
+						Expression: expr, Callees: callees, Symbols: symbols, Literals: literals,
 					})
 				}
 			}
@@ -1643,12 +1783,16 @@ func inspectBody(fset *token.FileSet, funcName string, root ast.Node, out *Outpu
 				parts := strings.Split(callee, ".")
 				m := parts[len(parts)-1]
 				if strictMethods[m] {
+					expr, callees, symbols, literals := extractGoSig(fset, x, x)
 					out.Assertions = append(out.Assertions, AssertionInfo{
 						Line: line, FuncName: funcName, Strictness: "strict", Kind: callee,
+						Expression: expr, Callees: callees, Symbols: symbols, Literals: literals,
 					})
 				} else if weakMethods[m] {
+					expr, callees, symbols, literals := extractGoSig(fset, x, x)
 					out.Assertions = append(out.Assertions, AssertionInfo{
 						Line: line, FuncName: funcName, Strictness: "weak", Kind: callee,
+						Expression: expr, Callees: callees, Symbols: symbols, Literals: literals,
 					})
 				}
 			} else if callee == "t.Fatal" || callee == "t.Fatalf" || callee == "t.Error" || callee == "t.Errorf" {

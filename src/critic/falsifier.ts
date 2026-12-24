@@ -7,6 +7,7 @@ import type {
   FalsificationResult,
 } from '../types/index.js';
 import { CleanroomRunner } from '../sandbox/runner.js';
+import type { CostCircuitBreaker } from './provider.js';
 
 export interface DifferentialFalsificationOptions {
   stageDir: string;
@@ -19,6 +20,7 @@ export interface DifferentialFalsificationOptions {
   allowUnsandboxed?: boolean;
   projectConfigDir?: string;
   hostDataDir?: string;
+  budgetBreaker?: CostCircuitBreaker;
   repairRepro?: (
     hypothesis: CriticHypothesis,
     errorOutput: string,
@@ -233,10 +235,15 @@ export async function runDifferentialFalsification(
 
     if (att.harness_error && !repairUsed && opts.repairRepro) {
       repairUsed = true;
-      const repaired = await opts.repairRepro(
-        { ...hypothesis, repro_script: currentRepro },
-        `${att.stderr_preview ?? ''}\n${att.stdout_preview ?? ''}`,
-      );
+      let repaired: CriticHypothesis['repro_script'] | undefined;
+      try {
+        repaired = await opts.repairRepro(
+          { ...hypothesis, repro_script: currentRepro },
+          `${att.stderr_preview ?? ''}\n${att.stdout_preview ?? ''}`,
+        );
+      } catch {
+        repaired = undefined;
+      }
       if (repaired && repaired.code.trim()) {
         currentRepro = repaired;
         // Restart consecutive requiredRuns verification with repaired script

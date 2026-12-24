@@ -12,7 +12,13 @@ import type {
   HumanResolutionRecord,
   RevisitTriggerState,
 } from '../types/index.js';
-import { deduplicateResolutionRecords, fitCalibrationModel } from './calibrator.js';
+import {
+  MAX_CALIBRATION_ECE,
+  MIN_CALIBRATION_SAMPLES,
+  deduplicateResolutionRecords,
+  fitCalibrationModel,
+  isExperimentalThresholds,
+} from './calibrator.js';
 import {
   createDefaultRevisitTriggers,
   evaluateRevisitTriggers,
@@ -141,19 +147,27 @@ export async function runProjectCalibration(
 
   return withProjectLock(lockPath, async () => {
     const state = await readCalibrationStateFile(filePath);
-    if (opts.records) {
-      state.records = deduplicateResolutionRecords(opts.records);
-    } else {
-      state.records = deduplicateResolutionRecords(state.records);
+    const minSamples = opts.minSamples ?? MIN_CALIBRATION_SAMPLES;
+    const maxEce = opts.maxEce ?? MAX_CALIBRATION_ECE;
+    const isExperimental = isExperimentalThresholds(minSamples, maxEce);
+
+    const candidateRecords = opts.records
+      ? deduplicateResolutionRecords(opts.records)
+      : deduplicateResolutionRecords(state.records);
+
+    const model = fitCalibrationModel(candidateRecords, {
+      method: opts.method,
+      minSamples,
+      maxEce,
+    });
+    const triggers = evaluateRevisitTriggers(candidateRecords);
+
+    if (isExperimental) {
+      // Experimental runs must never overwrite or mutate persisted records, triggers, or model.
+      return { model, triggers, state };
     }
 
-    const model = fitCalibrationModel(state.records, {
-      method: opts.method,
-      minSamples: opts.minSamples,
-      maxEce: opts.maxEce,
-    });
-    const triggers = evaluateRevisitTriggers(state.records);
-
+    state.records = candidateRecords;
     state.model = model;
     state.triggers = triggers;
     state.updated_at = new Date().toISOString();

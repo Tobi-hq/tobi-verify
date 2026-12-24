@@ -5,6 +5,7 @@ import type {
   CriticConfig,
   CriticHypothesis,
   CriticLLMProvider,
+  CriticProviderOrigin,
   CriticResult,
   ParallelSpecialistResult,
   ProbeResult,
@@ -17,6 +18,7 @@ import {
   computeCriticBudgetCap,
   CostCircuitBreaker,
   detectModelFamily,
+  resolveProviderOrigin,
   selectCriticExecutionPlan,
 } from './provider.js';
 import { requestReproRepair, runTaskFirstCritic } from './task-first.js';
@@ -38,6 +40,10 @@ export interface ParallelSpecialistCriticsOptions {
   protectedPaths?: string[];
   stageDir: string;
   baseDir?: string;
+  baseRev?: string;
+  anchorRev?: string;
+  projectMaxCostUsd?: number;
+  projectMaxCostPctOfBuilder?: number;
   diff?: string;
   changedPaths?: string[];
   probeSummaries?: ProbeResult[];
@@ -62,6 +68,7 @@ export interface ParallelSpecialistCriticsResult {
   routingCeiling: RoutingDecision;
   singleProviderFallback: boolean;
   costBreakerTripped: boolean;
+  budgetOvershot: boolean;
 }
 
 const SEVERITY_RANK: Record<CriticHypothesis['severity'], number> = {
@@ -135,12 +142,36 @@ function pickProviderForRole(
 ): CriticLLMProvider | null {
   if (providers.length === 0) return null;
   const builderFamily = detectModelFamily(builderModel);
-  const cross = providers.filter((p) => {
-    const fam = p.family !== 'other' ? p.family : detectModelFamily(p.defaultModel);
-    return builderFamily !== 'other' ? fam !== builderFamily : fam !== 'other';
-  });
+  const hasKnownBuilder =
+    Boolean(builderModel?.trim()) && builderFamily !== 'other';
+  const cross = hasKnownBuilder
+    ? providers.filter((p) => {
+        const fam =
+          p.family !== 'other' ? p.family : detectModelFamily(p.defaultModel);
+        return fam !== 'other' && fam !== builderFamily;
+      })
+    : [];
   const pool = cross.length > 0 ? cross : providers;
   return pool[roleIndex % pool.length]!;
+}
+
+function summarizeProviderOrigins(providers: CriticLLMProvider[]): {
+  isMock: boolean;
+  providerOrigin: CriticProviderOrigin;
+} {
+  if (providers.length === 0) {
+    return { isMock: false, providerOrigin: 'production' };
+  }
+  const origins = providers.map(resolveProviderOrigin);
+  const isMock = origins.some((o) => o.isMock);
+  const providerOrigin: CriticProviderOrigin = origins.some(
+    (o) => o.providerOrigin === 'mock_fixture',
+  )
+    ? 'mock_fixture'
+    : origins.some((o) => o.providerOrigin === 'mock_sdk')
+      ? 'mock_sdk'
+      : 'production';
+  return { isMock, providerOrigin };
 }
 
 /**
@@ -152,9 +183,13 @@ export async function runParallelSpecialistCritics(
   opts: ParallelSpecialistCriticsOptions,
 ): Promise<ParallelSpecialistCriticsResult> {
   const roles = opts.roles?.length ? opts.roles : [...SPECIALIST_ROLES];
+  const effectiveProjectMaxCost =
+    opts.projectMaxCostUsd ?? opts.config.max_cost_usd;
   const budgetCapUsd = computeCriticBudgetCap(
     opts.config.tier,
     opts.config.builder_cost_usd,
+    effectiveProjectMaxCost,
+    opts.projectMaxCostPctOfBuilder,
   );
 
   const providers = [
@@ -183,6 +218,7 @@ export async function runParallelSpecialistCritics(
         cost_usd: 0,
         budget_cap_usd: budgetCapUsd,
         findings: [],
+        budget_overshot: false,
         completion_status: isDisabled ? 'disabled' : 'incomplete',
         stage1_completed: false,
         stage2_completed: false,
@@ -197,10 +233,12 @@ export async function runParallelSpecialistCritics(
       routingCeiling: isDisabled ? 'human_spot_check' : 'human_required',
       singleProviderFallback: false,
       costBreakerTripped: false,
+      budgetOvershot: false,
     };
   }
 
   const breaker = new CostCircuitBreaker(budgetCapUsd);
+  const usedProviders: CriticLLMProvider[] = [plan.provider];
 
   interface SpecialistRunEnvelope {
     result: ParallelSpecialistResult;
@@ -213,6 +251,7 @@ export async function runParallelSpecialistCritics(
     diffTruncated: boolean;
     omittedFiles: string[];
     deletedFiles: string[];
+    budgetOvershot: boolean;
     completionStatus: Exclude<CriticCompletionStatus, 'disabled'>;
   }
 
@@ -221,6 +260,7 @@ export async function runParallelSpecialistCritics(
     roles.map(async (role, idx): Promise<SpecialistRunEnvelope> => {
       const assignedProvider =
         pickProviderForRole(providers, idx, opts.config.builder_model) ?? plan.provider!;
+      usedProviders.push(assignedProvider);
       const modelName = assignedProvider.defaultModel;
       const family =
         assignedProvider.family !== 'other'
@@ -234,12 +274,16 @@ export async function runParallelSpecialistCritics(
           protectedPaths: opts.protectedPaths,
           stageDir: opts.stageDir,
           baseDir: opts.baseDir,
+          baseRev: opts.baseRev,
+          anchorRev: opts.anchorRev,
           diff: opts.diff,
           changedPaths: opts.changedPaths,
           probeSummaries: opts.probeSummaries,
           tamperRadar: opts.tamperRadar,
           provider: assignedProvider,
           budgetBreaker: breaker,
+          projectMaxCostUsd: effectiveProjectMaxCost,
+          projectMaxCostPctOfBuilder: opts.projectMaxCostPctOfBuilder,
           model: modelName,
           projectConfigDir: opts.config.project_config_dir,
           hostDataDir: opts.config.host_data_dir,
@@ -280,6 +324,7 @@ export async function runParallelSpecialistCritics(
           diffTruncated: res.diffTruncated,
           omittedFiles: res.omittedFiles,
           deletedFiles: res.deletedFiles,
+          budgetOvershot: res.budgetOvershot,
           completionStatus: res.completionStatus,
         };
       } catch (err) {
@@ -304,12 +349,14 @@ export async function runParallelSpecialistCritics(
           diffTruncated: false,
           omittedFiles: [],
           deletedFiles: [],
+          budgetOvershot: false,
           completionStatus: 'failed',
         };
       }
     }),
   );
 
+  const originSummary = summarizeProviderOrigins(usedProviders);
   const specialistResults = specialistEnvelopes.map((e) => e.result);
   const specialistsSucceeded = specialistEnvelopes.filter((e) => e.succeeded).length;
   const specialistsFailed = specialistEnvelopes.length - specialistsSucceeded;
@@ -331,15 +378,23 @@ export async function runParallelSpecialistCritics(
     specialistsSucceeded > 0 &&
     totalLlmCalls > 0 &&
     allParseErrors.length === 0 &&
-    allExecutionErrors.length === 0
+    allExecutionErrors.length === 0 &&
+    !breaker.overshotCap
   ) {
     completionStatus = 'complete';
   } else if (
-    specialistsSucceeded === 0 &&
-    breaker.isTripped &&
-    totalLlmCalls === 0 &&
     allParseErrors.length === 0 &&
-    specialistEnvelopes.every((e) => e.completionStatus === 'incomplete')
+    specialistEnvelopes.every((e) => e.completionStatus === 'incomplete') &&
+    (breaker.isTripped ||
+      breaker.overshotCap ||
+      omittedFiles.length > 0 ||
+      totalLlmCalls === 0)
+  ) {
+    completionStatus = 'incomplete';
+  } else if (
+    (breaker.overshotCap || breaker.isTripped) &&
+    allParseErrors.length === 0 &&
+    specialistEnvelopes.every((e) => e.completionStatus !== 'failed')
   ) {
     completionStatus = 'incomplete';
   } else {
@@ -364,6 +419,9 @@ export async function runParallelSpecialistCritics(
 
   const outcomes: DifferentialFalsificationOutcome[] = [];
   let disputedSpec = false;
+  const repairErrors: string[] = [];
+  let repairBudgetRejected = false;
+  let repairOvershot = false;
 
   for (const hyp of mergedHypotheses) {
     const outcome = await runDifferentialFalsification(hyp, {
@@ -376,21 +434,46 @@ export async function runParallelSpecialistCritics(
       allowUnsandboxed: opts.config.allow_unsandboxed,
       projectConfigDir: opts.config.project_config_dir,
       hostDataDir: opts.config.host_data_dir,
+      budgetBreaker: breaker,
       repairRepro: async (failedHyp, errOut) => {
-        const repaired = await requestReproRepair({
-          provider: plan.provider!,
-          hypothesis: failedHyp,
-          errorOutput: errOut,
-          budgetBreaker: breaker,
-          model: plan.selectedModel ?? undefined,
-        });
-        return repaired.repro_script;
+        try {
+          const repaired = await requestReproRepair({
+            provider: plan.provider!,
+            hypothesis: failedHyp,
+            errorOutput: errOut,
+            budgetBreaker: breaker,
+            model: plan.selectedModel ?? undefined,
+            estimatedCallCostUsd: opts.estimatedCallCostUsd,
+          });
+          if (repaired.budgetRejected) {
+            repairBudgetRejected = true;
+            if (repaired.error) repairErrors.push(repaired.error);
+          }
+          if (repaired.budgetOvershot) {
+            repairOvershot = true;
+            if (repaired.error) repairErrors.push(repaired.error);
+          }
+          return repaired.repro_script;
+        } catch (err) {
+          repairErrors.push(`Repro repair provider error: ${(err as Error).message}`);
+          return undefined;
+        }
       },
     });
     outcomes.push(outcome);
     if (outcome.disputedSpec) {
       disputedSpec = true;
     }
+  }
+
+  const combinedExecutionErrors = [...allExecutionErrors, ...repairErrors];
+  const budgetOvershot =
+    breaker.overshotCap ||
+    specialistEnvelopes.some((e) => e.budgetOvershot) ||
+    repairOvershot;
+
+  if ((budgetOvershot || repairBudgetRejected || repairErrors.length > 0) && completionStatus === 'complete') {
+    completionStatus = 'incomplete';
   }
 
   const totalCostUsd = breaker.spentUsd;
@@ -402,11 +485,20 @@ export async function runParallelSpecialistCritics(
     specialistsFailed > 0 ||
     totalLlmCalls === 0 ||
     allParseErrors.length > 0 ||
-    allExecutionErrors.length > 0 ||
-    omittedFiles.length > 0
+    combinedExecutionErrors.length > 0 ||
+    omittedFiles.length > 0 ||
+    budgetOvershot ||
+    breaker.isTripped
   ) {
     routingCeiling = 'human_required';
   } else if (diffTruncated && routingCeiling === 'auto_promote') {
+    routingCeiling = 'human_spot_check';
+  }
+
+  if (
+    (originSummary.isMock || originSummary.providerOrigin === 'mock_fixture') &&
+    routingCeiling === 'auto_promote'
+  ) {
     routingCeiling = 'human_spot_check';
   }
 
@@ -423,12 +515,15 @@ export async function runParallelSpecialistCritics(
       cost_usd: Number(totalCostUsd.toFixed(6)),
       budget_cap_usd: Number(budgetCapUsd.toFixed(6)),
       findings: outcomes.map((o) => o.finding),
+      is_mock: originSummary.isMock,
+      provider_origin: originSummary.providerOrigin,
+      budget_overshot: budgetOvershot,
       completion_status: completionStatus,
       stage1_completed: stage1Completed,
       stage2_completed: stage2Completed,
       llm_calls_made: totalLlmCalls,
       parse_errors: allParseErrors,
-      execution_errors: allExecutionErrors,
+      execution_errors: combinedExecutionErrors,
       diff_truncated: diffTruncated,
       omitted_files: omittedFiles,
       deleted_files: deletedFiles,
@@ -439,6 +534,10 @@ export async function runParallelSpecialistCritics(
     disputedSpec,
     routingCeiling,
     singleProviderFallback: plan.singleProviderFallback,
-    costBreakerTripped: breaker.isTripped || (budgetCapUsd > 0 && breaker.spentUsd >= budgetCapUsd - 1e-9),
+    costBreakerTripped:
+      breaker.isTripped ||
+      repairBudgetRejected ||
+      (budgetCapUsd > 0 && breaker.spentUsd >= budgetCapUsd - 1e-9),
+    budgetOvershot,
   };
 }

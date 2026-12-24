@@ -202,14 +202,28 @@ export type CriticCompletionStatus =
   | 'failed'
   | 'disabled';
 
+export type CriticDiversity =
+  | 'cross_family'
+  | 'same_family'
+  | 'unknown_builder'
+  | 'none';
+
+export type CriticProviderOrigin =
+  | 'production'
+  | 'mock_fixture'
+  | 'mock_sdk';
+
 export interface CriticResult {
   enabled: boolean;
   mode: 'task_first_then_diff' | 'parallel_specialists' | 'disabled';
   models: string[];
-  diversity: 'cross_family' | 'same_family' | 'none';
+  diversity: CriticDiversity;
   cost_usd: number;
   budget_cap_usd: number;
   findings: CriticFinding[];
+  is_mock?: boolean;
+  provider_origin?: CriticProviderOrigin;
+  budget_overshot?: boolean;
   completion_status?: CriticCompletionStatus;
   stage1_completed?: boolean;
   stage2_completed?: boolean;
@@ -531,6 +545,8 @@ export interface CriticLLMProvider {
   defaultModel: string;
   family: ModelFamily;
   availableModels?: string[];
+  isMock?: boolean;
+  providerOrigin?: CriticProviderOrigin;
   complete(req: CriticLLMRequest): Promise<CriticLLMResponse>;
 }
 
@@ -538,6 +554,7 @@ export interface CriticConfig {
   tier: VerificationTier;
   builder_model?: string;
   builder_cost_usd?: number;
+  max_cost_usd?: number;
   provider?: CriticLLMProvider;
   providers?: CriticLLMProvider[];
   max_repro_attempts?: number;
@@ -669,6 +686,8 @@ export interface CatchingTestResult {
   stderr_preview?: string;
 }
 
+export type BaselineTestStatus = 'passed' | 'failed' | 'harness_error' | 'skipped';
+
 export interface AchResult {
   enabled: boolean;
   changed_files: string[];
@@ -682,6 +701,9 @@ export interface AchResult {
   mutants: MutantSpec[];
   catching_tests: CatchingTestResult[];
   duration_ms: number;
+  baseline_test_status?: BaselineTestStatus;
+  baseline_test_exit_code?: number;
+  baseline_test_error?: string;
 }
 
 export type SpecialistRole = 'logic' | 'security' | 'domain_visual';
@@ -709,7 +731,7 @@ export interface HumanResolutionRecord {
   outcome: HumanResolutionOutcome;
   tier?: VerificationTier;
   evidence_level?: OrdinalEvidenceLevel;
-  raw_score: number;
+  raw_score: number | null;
   had_proven_finding?: boolean;
   resolved_by?: string;
   notes?: string;
@@ -723,6 +745,7 @@ export interface CalibrationModel {
   schema_version: 2;
   method: CalibrationMethod;
   unlocked: boolean;
+  experimental?: boolean;
   sample_count: number;
   unique_bundles_count?: number;
   min_samples_required: number;

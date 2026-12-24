@@ -13,6 +13,7 @@ import type {
 import {
   computeCriticBudgetCap,
   CostCircuitBreaker,
+  resolveProviderOrigin,
   selectCriticExecutionPlan,
 } from './provider.js';
 import {
@@ -39,6 +40,10 @@ export interface RunL3CriticPipelineOptions {
   protectedPaths?: string[];
   stageDir: string;
   baseDir?: string;
+  baseRev?: string;
+  anchorRev?: string;
+  projectMaxCostUsd?: number;
+  projectMaxCostPctOfBuilder?: number;
   diff?: string;
   changedPaths?: string[];
   probeSummaries?: ProbeResult[];
@@ -73,9 +78,13 @@ export interface RunL3CriticPipelineResult {
 export async function runL3CriticPipeline(
   opts: RunL3CriticPipelineOptions,
 ): Promise<RunL3CriticPipelineResult> {
+  const effectiveProjectMaxCost =
+    opts.projectMaxCostUsd ?? opts.config.max_cost_usd;
   const budgetCapUsd = computeCriticBudgetCap(
     opts.config.tier,
     opts.config.builder_cost_usd,
+    effectiveProjectMaxCost,
+    opts.projectMaxCostPctOfBuilder,
   );
 
   if (opts.config.tier === 'fast') {
@@ -88,6 +97,7 @@ export async function runL3CriticPipeline(
         cost_usd: 0,
         budget_cap_usd: 0,
         findings: [],
+        budget_overshot: false,
         completion_status: 'disabled',
         stage1_completed: false,
         stage2_completed: false,
@@ -112,6 +122,10 @@ export async function runL3CriticPipeline(
       protectedPaths: opts.protectedPaths,
       stageDir: opts.stageDir,
       baseDir: opts.baseDir,
+      baseRev: opts.baseRev,
+      anchorRev: opts.anchorRev,
+      projectMaxCostUsd: effectiveProjectMaxCost,
+      projectMaxCostPctOfBuilder: opts.projectMaxCostPctOfBuilder,
       diff: opts.diff,
       changedPaths: opts.changedPaths,
       probeSummaries: opts.probeSummaries,
@@ -169,6 +183,7 @@ export async function runL3CriticPipeline(
         cost_usd: 0,
         budget_cap_usd: budgetCapUsd,
         findings: [],
+        budget_overshot: false,
         completion_status: 'incomplete',
         stage1_completed: false,
         stage2_completed: false,
@@ -185,6 +200,7 @@ export async function runL3CriticPipeline(
     };
   }
 
+  const originMeta = resolveProviderOrigin(plan.provider);
   const breaker = new CostCircuitBreaker(budgetCapUsd);
   const taskFirstRes = await runTaskFirstCritic({
     goal: opts.goal,
@@ -192,12 +208,16 @@ export async function runL3CriticPipeline(
     protectedPaths: opts.protectedPaths,
     stageDir: opts.stageDir,
     baseDir: opts.baseDir,
+    baseRev: opts.baseRev,
+    anchorRev: opts.anchorRev,
     diff: opts.diff,
     changedPaths: opts.changedPaths,
     probeSummaries: opts.probeSummaries,
     tamperRadar: opts.tamperRadar,
     provider: plan.provider,
     budgetBreaker: breaker,
+    projectMaxCostUsd: effectiveProjectMaxCost,
+    projectMaxCostPctOfBuilder: opts.projectMaxCostPctOfBuilder,
     model: plan.selectedModel ?? undefined,
     projectConfigDir: opts.config.project_config_dir,
     hostDataDir: opts.config.host_data_dir,
@@ -219,6 +239,9 @@ export async function runL3CriticPipeline(
 
   const outcomes: DifferentialFalsificationOutcome[] = [];
   let disputedSpec = false;
+  const repairErrors: string[] = [];
+  let repairBudgetRejected = false;
+  let repairOvershot = false;
 
   for (const hyp of taskFirstRes.hypotheses) {
     const outcome = await runDifferentialFalsification(hyp, {
@@ -231,15 +254,30 @@ export async function runL3CriticPipeline(
       allowUnsandboxed: opts.config.allow_unsandboxed,
       projectConfigDir: opts.config.project_config_dir,
       hostDataDir: opts.config.host_data_dir,
+      budgetBreaker: breaker,
       repairRepro: async (failedHyp, errOut) => {
-        const repaired = await requestReproRepair({
-          provider: plan.provider!,
-          hypothesis: failedHyp,
-          errorOutput: errOut,
-          budgetBreaker: breaker,
-          model: plan.selectedModel ?? undefined,
-        });
-        return repaired.repro_script;
+        try {
+          const repaired = await requestReproRepair({
+            provider: plan.provider!,
+            hypothesis: failedHyp,
+            errorOutput: errOut,
+            budgetBreaker: breaker,
+            model: plan.selectedModel ?? undefined,
+            estimatedCallCostUsd: opts.estimatedCallCostUsd,
+          });
+          if (repaired.budgetRejected) {
+            repairBudgetRejected = true;
+            if (repaired.error) repairErrors.push(repaired.error);
+          }
+          if (repaired.budgetOvershot) {
+            repairOvershot = true;
+            if (repaired.error) repairErrors.push(repaired.error);
+          }
+          return repaired.repro_script;
+        } catch (err) {
+          repairErrors.push(`Repro repair provider error: ${(err as Error).message}`);
+          return undefined;
+        }
       },
     });
     outcomes.push(outcome);
@@ -248,19 +286,45 @@ export async function runL3CriticPipeline(
     }
   }
 
+  const executionErrors = [...taskFirstRes.executionErrors, ...repairErrors];
+  const budgetOvershot =
+    breaker.overshotCap || taskFirstRes.budgetOvershot || repairOvershot;
+  const costBreakerTripped =
+    breaker.isTripped ||
+    taskFirstRes.audit.costBreakerTripped ||
+    repairBudgetRejected;
+
+  let completionStatus = taskFirstRes.completionStatus;
+  if (
+    (budgetOvershot || repairBudgetRejected || repairErrors.length > 0) &&
+    completionStatus === 'complete'
+  ) {
+    completionStatus = 'incomplete';
+  }
+
+  taskFirstRes.audit.costBreakerTripped = costBreakerTripped;
+
   let routingCeiling: RoutingDecision = plan.routingCeiling;
   if (
-    taskFirstRes.completionStatus !== 'complete' ||
+    completionStatus !== 'complete' ||
     !taskFirstRes.stage1Completed ||
     !taskFirstRes.stage2Completed ||
     taskFirstRes.llmCallsMade === 0 ||
     taskFirstRes.parseErrors.length > 0 ||
-    taskFirstRes.executionErrors.length > 0 ||
-    taskFirstRes.audit.costBreakerTripped ||
+    executionErrors.length > 0 ||
+    costBreakerTripped ||
+    budgetOvershot ||
     taskFirstRes.omittedFiles.length > 0
   ) {
     routingCeiling = 'human_required';
   } else if (taskFirstRes.diffTruncated && routingCeiling === 'auto_promote') {
+    routingCeiling = 'human_spot_check';
+  }
+
+  if (
+    (originMeta.isMock || originMeta.providerOrigin === 'mock_fixture') &&
+    routingCeiling === 'auto_promote'
+  ) {
     routingCeiling = 'human_spot_check';
   }
 
@@ -273,12 +337,15 @@ export async function runL3CriticPipeline(
       cost_usd: Number(breaker.spentUsd.toFixed(6)),
       budget_cap_usd: Number(budgetCapUsd.toFixed(6)),
       findings: outcomes.map((o) => o.finding),
-      completion_status: taskFirstRes.completionStatus,
+      is_mock: originMeta.isMock,
+      provider_origin: originMeta.providerOrigin,
+      budget_overshot: budgetOvershot,
+      completion_status: completionStatus,
       stage1_completed: taskFirstRes.stage1Completed,
       stage2_completed: taskFirstRes.stage2Completed,
       llm_calls_made: taskFirstRes.llmCallsMade,
       parse_errors: taskFirstRes.parseErrors,
-      execution_errors: taskFirstRes.executionErrors,
+      execution_errors: executionErrors,
       diff_truncated: taskFirstRes.diffTruncated,
       omitted_files: taskFirstRes.omittedFiles,
       deleted_files: taskFirstRes.deletedFiles,

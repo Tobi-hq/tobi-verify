@@ -1,4 +1,4 @@
-import { readdirSync, statSync } from 'node:fs';
+import { readdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type {
   CriticFinding,
@@ -29,6 +29,109 @@ const DISCOVERY_EXCLUDED_FILES = new Set([
   'package-lock.json',
   'tsconfig.json',
 ]);
+
+export interface CanonicalInputFile {
+  rawPath: string;
+  canonicalPath: string;
+  relativePath: string;
+}
+
+/**
+ * Canonicalizes a file or directory path via `realpathSync`, falling back to
+ * canonicalizing the deepest existing ancestor directory + remaining segments
+ * so symlinked system prefixes (e.g., `/tmp` -> `/private/tmp`) normalize consistently.
+ */
+export function canonicalizePath(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    const parts: string[] = [];
+    let current = resolved;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      parts.unshift(path.basename(current));
+      current = parent;
+      try {
+        const realParent = realpathSync(current);
+        return path.join(realParent, ...parts);
+      } catch {
+        // continue walking up to an existing ancestor
+      }
+    }
+  }
+}
+
+/**
+ * Returns true iff `candidatePath` resolves strictly inside `parentDir`
+ * (never equal to `parentDir` and never traversing outside via `..` or symlinks).
+ */
+export function isPathStrictlyInside(
+  parentDir: string,
+  candidatePath: string,
+): boolean {
+  const canonParent = canonicalizePath(parentDir);
+  const canonCandidate = canonicalizePath(candidatePath);
+  const rel = path.relative(canonParent, canonCandidate);
+  return (
+    rel !== '' &&
+    rel !== '..' &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  );
+}
+
+/**
+ * Resolves candidate input paths against `workspaceDir`, optionally rejects
+ * paths that escape `workspaceDir`, and deduplicates by canonical path while
+ * preserving first-seen order.
+ */
+export function deduplicateDomainInputPaths(
+  workspaceDir: string,
+  candidatePaths: Array<string | undefined | null>,
+  opts?: { rejectOutsideWorkspace?: boolean },
+): CanonicalInputFile[] {
+  const canonWorkspace = canonicalizePath(workspaceDir);
+  const seen = new Set<string>();
+  const deduped: CanonicalInputFile[] = [];
+
+  for (const rawPath of candidatePaths) {
+    if (!rawPath || rawPath.trim().length === 0) continue;
+    const resolved = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : path.resolve(workspaceDir, rawPath);
+    const canonicalPath = canonicalizePath(resolved);
+    const relativePath = path.relative(canonWorkspace, canonicalPath);
+
+    if (opts?.rejectOutsideWorkspace) {
+      const isOutside =
+        relativePath === '' ||
+        relativePath === '..' ||
+        relativePath.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relativePath);
+      if (isOutside) {
+        throw new Error(
+          `Domain input path traversal rejected: "${rawPath}" resolves to "${canonicalPath}" outside workspace_dir "${canonWorkspace}"`,
+        );
+      }
+    }
+
+    const dedupKey =
+      process.platform === 'win32' ? canonicalPath.toLowerCase() : canonicalPath;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    deduped.push({
+      rawPath,
+      canonicalPath,
+      relativePath,
+    });
+  }
+
+  return deduped;
+}
 
 /**
  * Deterministically discovers candidate files inside `workspaceDir`,

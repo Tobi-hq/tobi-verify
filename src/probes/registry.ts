@@ -141,7 +141,12 @@ export class ProbeRegistry {
   resolveExecutableProbes(
     ids: string[],
     holdouts: HoldoutSpec[] = []
-  ): { resolved: ProbeDefinition[]; missing: string[]; domainTypes: DomainProbeType[] } {
+  ): {
+    resolved: ProbeDefinition[];
+    missing: string[];
+    domainTypes: DomainProbeType[];
+    holdoutIds: string[];
+  } {
     const holdoutMap = new Map<string, HoldoutSpec>();
     for (const h of holdouts) {
       holdoutMap.set(normalizeHoldoutId(h.id), h);
@@ -150,8 +155,10 @@ export class ProbeRegistry {
     const resolved: ProbeDefinition[] = [];
     const missing: string[] = [];
     const domainTypes: DomainProbeType[] = [];
+    const holdoutIds: string[] = [];
     const seenResolvedIds = new Set<string>();
     const seenMissingIds = new Set<string>();
+    const seenHoldoutIds = new Set<string>();
 
     for (const rawId of ids) {
       if (rawId === 'builtin:ast-tamper-radar') {
@@ -171,8 +178,26 @@ export class ProbeRegistry {
         continue;
       }
 
+      // Any ID matching a stored holdout (whether `holdout:ho-xxx` or bare `ho-xxx`)
+      // MUST route exclusively through the holdout budget-checked runner, never ProbeRegistry.
+      const normalizedHoldoutId = normalizeHoldoutId(rawId);
+      if (holdoutMap.has(normalizedHoldoutId)) {
+        if (!seenHoldoutIds.has(normalizedHoldoutId)) {
+          seenHoldoutIds.add(normalizedHoldoutId);
+          holdoutIds.push(normalizedHoldoutId);
+        }
+        continue;
+      }
+
       const registered = this.probes.get(rawId);
       if (registered) {
+        if (registered.kind === 'holdout') {
+          if (!seenHoldoutIds.has(normalizedHoldoutId)) {
+            seenHoldoutIds.add(normalizedHoldoutId);
+            holdoutIds.push(normalizedHoldoutId);
+          }
+          continue;
+        }
         if (registered.command.startsWith('__domain_probe_')) {
           const domain = rawId.replace(/^domain:/, '') as DomainProbeType;
           if (!domainTypes.includes(domain)) {
@@ -187,18 +212,8 @@ export class ProbeRegistry {
         continue;
       }
 
-      const holdout = holdoutMap.get(normalizeHoldoutId(rawId));
-      if (holdout) {
-        const def = holdoutToProbeDefinition(holdout);
-        if (!seenResolvedIds.has(def.id)) {
-          seenResolvedIds.add(def.id);
-          resolved.push(def);
-        }
-        continue;
-      }
-
       const canonicalMissing = rawId.startsWith('holdout:')
-        ? toPrefixedHoldoutId(normalizeHoldoutId(rawId))
+        ? toPrefixedHoldoutId(normalizedHoldoutId)
         : rawId;
       if (!seenMissingIds.has(canonicalMissing)) {
         seenMissingIds.add(canonicalMissing);
@@ -206,7 +221,7 @@ export class ProbeRegistry {
       }
     }
 
-    return { resolved, missing, domainTypes };
+    return { resolved, missing, domainTypes, holdoutIds };
   }
 
   /**
@@ -220,6 +235,11 @@ export class ProbeRegistry {
     if (probe.command === '__builtin_tamper_radar__') {
       throw new Error(
         'builtin:ast-tamper-radar is executed by Tamper Radar, not CleanroomRunner'
+      );
+    }
+    if (probe.kind === 'holdout') {
+      throw new Error(
+        `Holdout probe ${probe.id} must execute exclusively through the holdout budget-checked runner`
       );
     }
 
@@ -237,10 +257,7 @@ export class ProbeRegistry {
     });
 
     let baseExitCode: number | undefined;
-    if (
-      opts.baseWorkspaceDir &&
-      (probe.hard_gate || probe.kind === 'holdout')
-    ) {
+    if (opts.baseWorkspaceDir && probe.hard_gate) {
       const baseRes = await execFn({
         workspaceDir: opts.baseWorkspaceDir,
         command: probe.command,

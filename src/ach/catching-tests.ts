@@ -1,10 +1,10 @@
 import {
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
-  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -15,6 +15,7 @@ import { detectLanguage } from '../tamper/ast-engine.js';
 import { normalizeRelPath } from '../tamper/coverage.js';
 import type {
   AchResult,
+  BaselineTestStatus,
   CatchingTestResult,
   CleanroomExecOptions,
   CleanroomExecResult,
@@ -45,13 +46,39 @@ export interface AchPipelineOptions {
   synthesizeCatchingTestFn?: (mutant: MutantSpec) => string;
 }
 
-const SKIP_COPY_DIRS = new Set(['.git', '.tobi-verify', 'node_modules', '__pycache__', '.pytest_cache']);
+const SKIP_COPY_DIRS = new Set(['.git', '.tobi-verify', '__pycache__', '.pytest_cache']);
+const SKIP_DISCOVER_DIRS = new Set(['.git', '.tobi-verify', 'node_modules', '__pycache__', '.pytest_cache']);
+const MAX_NODE_MODULES_FILES = 5000;
+const MAX_NODE_MODULES_BYTES = 50 * 1024 * 1024; // 50 MiB
+const MODULE_LOAD_ERROR_RE =
+  /ERR_MODULE_NOT_FOUND|Cannot find package\b|Cannot find module\b|ModuleNotFoundError\b/;
 
-function copyWorkspaceTree(srcDir: string, destDir: string): void {
+interface CopyTreeState {
+  nodeModulesFiles: number;
+  nodeModulesBytes: number;
+  nodeModulesTruncated: boolean;
+  skippedSymlinkInNodeModules: boolean;
+}
+
+function copyWorkspaceTree(
+  srcDir: string,
+  destDir: string,
+  state?: CopyTreeState,
+  inNodeModules = false,
+): CopyTreeState {
+  const copyState: CopyTreeState = state ?? {
+    nodeModulesFiles: 0,
+    nodeModulesBytes: 0,
+    nodeModulesTruncated: false,
+    skippedSymlinkInNodeModules: false,
+  };
   mkdirSync(destDir, { recursive: true });
-  const entries = readdirSync(srcDir, { withFileTypes: true });
+  const entries = readdirSync(srcDir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
   for (const entry of entries) {
     if (SKIP_COPY_DIRS.has(entry.name)) continue;
+    const entryInNodeModules = inNodeModules || entry.name === 'node_modules';
     const srcPath = join(srcDir, entry.name);
     const destPath = join(destDir, entry.name);
     let st;
@@ -60,13 +87,47 @@ function copyWorkspaceTree(srcDir: string, destDir: string): void {
     } catch {
       continue;
     }
-    if (st.isSymbolicLink() || st.isFIFO() || st.isSocket()) continue;
+    if (st.isSymbolicLink()) {
+      if (entryInNodeModules) {
+        copyState.skippedSymlinkInNodeModules = true;
+      }
+      continue;
+    }
+    if (st.isFIFO() || st.isSocket() || st.isBlockDevice() || st.isCharacterDevice()) {
+      continue;
+    }
     if (st.isDirectory()) {
-      copyWorkspaceTree(srcPath, destPath);
+      if (
+        entryInNodeModules &&
+        (copyState.nodeModulesFiles >= MAX_NODE_MODULES_FILES ||
+          copyState.nodeModulesBytes >= MAX_NODE_MODULES_BYTES)
+      ) {
+        copyState.nodeModulesTruncated = true;
+        continue;
+      }
+      copyWorkspaceTree(srcPath, destPath, copyState, entryInNodeModules);
     } else if (st.isFile()) {
-      writeFileSync(destPath, readFileSync(srcPath));
+      if (entryInNodeModules) {
+        if (
+          copyState.nodeModulesFiles >= MAX_NODE_MODULES_FILES ||
+          copyState.nodeModulesBytes + st.size > MAX_NODE_MODULES_BYTES
+        ) {
+          copyState.nodeModulesTruncated = true;
+          continue;
+        }
+        copyState.nodeModulesFiles += 1;
+        copyState.nodeModulesBytes += st.size;
+      }
+      try {
+        copyFileSync(srcPath, destPath);
+      } catch {
+        if (entryInNodeModules) {
+          copyState.nodeModulesTruncated = true;
+        }
+      }
     }
   }
+  return copyState;
 }
 
 function discoverTestFiles(rootDir: string): {
@@ -81,7 +142,7 @@ function discoverTestFiles(rootDir: string): {
   function walk(cur: string): void {
     if (!existsSync(cur)) return;
     for (const entry of readdirSync(cur, { withFileTypes: true })) {
-      if (SKIP_COPY_DIRS.has(entry.name)) continue;
+      if (SKIP_DISCOVER_DIRS.has(entry.name)) continue;
       const full = join(cur, entry.name);
       let st;
       try {
@@ -128,18 +189,18 @@ function resolveGoBinary(): string {
   return 'go';
 }
 
-function resolveDefaultTestRunner(stageDir: string): { command: string; args: string[] } {
+function resolveDefaultTestRunner(stageDir: string): { command: string; args: string[]; hasTests: boolean } {
   const discovered = discoverTestFiles(stageDir);
   if (discovered.nodeTests.length > 0) {
-    return { command: process.execPath, args: ['--test', ...discovered.nodeTests] };
+    return { command: process.execPath, args: ['--test', ...discovered.nodeTests], hasTests: true };
   }
   if (discovered.pythonTests.length > 0) {
-    return { command: resolvePythonBinary(), args: ['-m', 'unittest', ...discovered.pythonTests] };
+    return { command: resolvePythonBinary(), args: ['-m', 'unittest', ...discovered.pythonTests], hasTests: true };
   }
   if (discovered.goTests.length > 0) {
-    return { command: resolveGoBinary(), args: ['test', './...'] };
+    return { command: resolveGoBinary(), args: ['test', './...'], hasTests: true };
   }
-  return { command: process.execPath, args: ['--test'] };
+  return { command: process.execPath, args: ['--test'], hasTests: false };
 }
 
 /**
@@ -413,6 +474,7 @@ export async function runAchPipeline(opts: AchPipelineOptions): Promise<AchResul
       mutants: [],
       catching_tests: [],
       duration_ms: Date.now() - start,
+      baseline_test_status: 'skipped',
     };
   }
 
@@ -426,30 +488,83 @@ export async function runAchPipeline(opts: AchPipelineOptions): Promise<AchResul
   });
 
   const runnerSpec = opts.testCommand
-    ? { command: opts.testCommand, args: opts.testArgs ?? [] }
+    ? { command: opts.testCommand, args: opts.testArgs ?? [], hasTests: true }
     : resolveDefaultTestRunner(opts.stageDir);
 
   const catchingTests: CatchingTestResult[] = [];
   const executedMutants: GeneratedMutant[] = [];
+  let baselineTestStatus: BaselineTestStatus = 'skipped';
+  let baselineTestExitCode: number | undefined;
+  let baselineTestError: string | undefined;
 
   if (activeMutants.length > 0) {
     // Baseline verification on head_rev (stageDir)
-    const headBaseTemp = mkdtempSync(join(tmpdir(), 'tobi-ach-head-'));
     let headRevPassed = false;
-    try {
-      copyWorkspaceTree(opts.stageDir, headBaseTemp);
-      const headRes = await execFn({
-        workspaceDir: headBaseTemp,
-        command: runnerSpec.command,
-        args: runnerSpec.args,
-        timeoutMs,
-        allowUnsandboxed: opts.allowUnsandboxed,
-      });
-      headRevPassed = headRes.exit_code === 0;
-    } catch {
-      headRevPassed = false;
-    } finally {
-      rmSync(headBaseTemp, { recursive: true, force: true });
+    if (runnerSpec.hasTests) {
+      const headBaseTemp = mkdtempSync(join(tmpdir(), 'tobi-ach-head-'));
+      try {
+        copyWorkspaceTree(opts.stageDir, headBaseTemp);
+        const headRes = await execFn({
+          workspaceDir: headBaseTemp,
+          command: runnerSpec.command,
+          args: runnerSpec.args,
+          timeoutMs,
+          allowUnsandboxed: opts.allowUnsandboxed,
+        });
+        baselineTestExitCode = headRes.exit_code;
+        if (headRes.killed_reason) {
+          baselineTestStatus = 'harness_error';
+          baselineTestError = `Baseline test suite killed (${headRes.killed_reason})${
+            headRes.stderr ? `: ${headRes.stderr.trim().slice(0, 300)}` : ''
+          }`;
+          headRevPassed = false;
+        } else if (headRes.exit_code === 0) {
+          baselineTestStatus = 'passed';
+          headRevPassed = true;
+        } else {
+          const combined = `${headRes.stderr}\n${headRes.stdout}`;
+          let isHarnessErr =
+            headRes.exit_code === 126 ||
+            headRes.exit_code === 127 ||
+            (/^(?:SyntaxError|IndentationError):/m.test(combined) &&
+              !/AssertionError|Assertion failed|not ok /i.test(combined)) ||
+            (/command not found|No such file or directory/i.test(combined) &&
+              !/AssertionError|Assertion failed|not ok /i.test(combined));
+          let harnessErrorDetail: string | undefined;
+
+          if (!isHarnessErr && MODULE_LOAD_ERROR_RE.test(combined)) {
+            try {
+              const origRes = await execFn({
+                workspaceDir: opts.stageDir,
+                command: runnerSpec.command,
+                args: runnerSpec.args,
+                timeoutMs,
+                allowUnsandboxed: opts.allowUnsandboxed,
+              });
+              if (!origRes.killed_reason && origRes.exit_code === 0) {
+                isHarnessErr = true;
+                const copyErrPreview = (headRes.stderr || headRes.stdout).trim().slice(0, 320);
+                harnessErrorDetail = `ACH isolated copy failed to load dependency while original stageDir passed (exit_code=0): ${copyErrPreview}`;
+              }
+            } catch {
+              // Original stageDir could not execute in Cleanroom either; keep failed status.
+            }
+          }
+
+          baselineTestStatus = isHarnessErr ? 'harness_error' : 'failed';
+          baselineTestError =
+            harnessErrorDetail ??
+            ((headRes.stderr || headRes.stdout).trim().slice(0, 512) ||
+              `Baseline test suite exited with code ${headRes.exit_code}`);
+          headRevPassed = false;
+        }
+      } catch (err) {
+        baselineTestStatus = 'harness_error';
+        baselineTestError = err instanceof Error ? err.message : String(err);
+        headRevPassed = false;
+      } finally {
+        rmSync(headBaseTemp, { recursive: true, force: true });
+      }
     }
 
     // Step 4: Execute each active mutant in an isolated temp Cleanroom copy
@@ -590,5 +705,8 @@ export async function runAchPipeline(opts: AchPipelineOptions): Promise<AchResul
     mutants: allMutants.map(toPublicMutantSpec),
     catching_tests: catchingTests,
     duration_ms: Date.now() - start,
+    baseline_test_status: baselineTestStatus,
+    ...(baselineTestExitCode !== undefined ? { baseline_test_exit_code: baselineTestExitCode } : {}),
+    ...(baselineTestError !== undefined ? { baseline_test_error: baselineTestError } : {}),
   };
 }
