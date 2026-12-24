@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { CleanroomRunner } from '../sandbox/index.js';
 import { detectLanguage } from '../tamper/ast-engine.js';
 import { normalizeRelPath } from '../tamper/coverage.js';
@@ -155,6 +156,14 @@ function readPackageJsonObject(pkgJsonPath: string): Record<string, unknown> | n
 
 export interface MaterializeLocalFileDependenciesOptions {
   overwriteExisting?: boolean;
+  onlyMatchingFiles?: string[];
+}
+
+interface LocalFileDependencyMapping {
+  pkgName: string;
+  resolvedTarget: string;
+  realTarget: string;
+  destPkgDir: string;
 }
 
 function pathEntryExists(targetPath: string): boolean {
@@ -166,11 +175,7 @@ function pathEntryExists(targetPath: string): boolean {
   }
 }
 
-function materializeLocalFileDependenciesWithState(
-  workspaceDir: string,
-  opts: MaterializeLocalFileDependenciesOptions | undefined,
-  copyState: CopyTreeState,
-): string[] {
+function listLocalFileDependencyMappings(workspaceDir: string): LocalFileDependencyMapping[] {
   const manifest = readPackageJsonObject(join(workspaceDir, 'package.json'));
   if (!manifest) return [];
 
@@ -191,8 +196,7 @@ function materializeLocalFileDependenciesWithState(
     return [];
   }
 
-  const overwriteExisting = opts?.overwriteExisting === true;
-  const materialized: string[] = [];
+  const mappings: LocalFileDependencyMapping[] = [];
 
   for (const section of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
     const depsObj = manifest[section];
@@ -233,18 +237,264 @@ function materializeLocalFileDependenciesWithState(
         if (st.isSymbolicLink() || !st.isDirectory()) continue;
         const realTarget = realpathSync(resolvedTarget);
         if (!isStrictlyInsideDir(realRoot, realTarget)) continue;
+        mappings.push({ pkgName, resolvedTarget, realTarget, destPkgDir });
       } catch {
         continue;
       }
+    }
+  }
 
-      if (pathEntryExists(destPkgDir)) {
-        if (!overwriteExisting) continue;
-        rmSync(destPkgDir, { recursive: true, force: true });
+  return mappings;
+}
+
+function resolveWorkspaceMatchPaths(
+  workspaceDir: string,
+  onlyMatchingFiles: string[],
+): string[] {
+  const absRoot = resolve(workspaceDir);
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(workspaceDir);
+  } catch {
+    realRoot = absRoot;
+  }
+
+  const resolved: string[] = [];
+  for (const rawFile of onlyMatchingFiles) {
+    const trimmed = rawFile.trim();
+    if (!trimmed) continue;
+    const normalized = trimmed.replace(/\\/g, '/');
+    let candidate: string;
+    if (isAbsolute(normalized)) {
+      const absCandidate = resolve(normalized);
+      if (isStrictlyInsideDir(absRoot, absCandidate)) {
+        candidate = absCandidate;
+      } else if (isStrictlyInsideDir(realRoot, absCandidate)) {
+        candidate = resolve(absRoot, relative(realRoot, absCandidate));
+      } else {
+        continue;
+      }
+    } else {
+      const relNorm = normalizeRelPath(normalized);
+      if (!relNorm || relNorm === '.') continue;
+      candidate = resolve(absRoot, relNorm);
+      if (!isStrictlyInsideDir(absRoot, candidate)) continue;
+    }
+    resolved.push(candidate);
+  }
+  return resolved;
+}
+
+function hasSymlinkInSubpath(baseDir: string, targetPath: string): boolean {
+  const rel = relative(baseDir, targetPath);
+  if (!rel || rel === '.') return false;
+  const parts = rel.split(sep).filter(Boolean);
+  let cur = baseDir;
+  for (const part of parts) {
+    cur = join(cur, part);
+    if (!pathEntryExists(cur)) return false;
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function overlaySinglePackageFile(
+  srcFile: string,
+  destFile: string,
+  realTarget: string,
+  destPkgDir: string,
+): boolean {
+  try {
+    if (!pathEntryExists(srcFile)) return false;
+    const srcStat = lstatSync(srcFile);
+    if (srcStat.isSymbolicLink() || !srcStat.isFile()) return false;
+    if (!isStrictlyInsideDir(realTarget, realpathSync(srcFile))) return false;
+    if (hasSymlinkInSubpath(destPkgDir, destFile)) return false;
+    if (pathEntryExists(destFile) && lstatSync(destFile).isDirectory()) return false;
+    mkdirSync(dirname(destFile), { recursive: true });
+    copyFileSync(srcFile, destFile);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const BUILT_ARTIFACT_PATH_RE = /^(?:dist|build|out|lib|\.next)\//i;
+
+function collectPackageEntryTargets(manifest: Record<string, unknown> | null): string[] {
+  if (!manifest) return [];
+  const targets = new Set<string>();
+
+  const addTarget = (raw: unknown): void => {
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.includes('*') || /\.d\.[cm]?ts$/i.test(trimmed)) return;
+    const rel = normalizeRelPath(trimmed.replace(/\\/g, '/'));
+    if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) return;
+    targets.add(rel);
+  };
+
+  addTarget(manifest.main);
+  addTarget(manifest.module);
+
+  const walkExports = (val: unknown, depth = 0): void => {
+    if (depth > 8 || val == null) return;
+    if (typeof val === 'string') {
+      addTarget(val);
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) walkExports(item, depth + 1);
+      return;
+    }
+    if (typeof val === 'object') {
+      for (const child of Object.values(val as Record<string, unknown>)) {
+        walkExports(child, depth + 1);
+      }
+    }
+  };
+
+  walkExports(manifest.exports);
+  return Array.from(targets);
+}
+
+function findUnmappableBuiltEntryPoint(
+  mapping: LocalFileDependencyMapping,
+  relPath: string,
+): string | null {
+  if (!pathEntryExists(mapping.destPkgDir)) return null;
+  try {
+    const destStat = lstatSync(mapping.destPkgDir);
+    if (destStat.isSymbolicLink() || !destStat.isDirectory()) return null;
+  } catch {
+    return null;
+  }
+
+  const destTarget = resolve(mapping.destPkgDir, relPath);
+  if (!isStrictlyInsideDir(mapping.destPkgDir, destTarget)) return null;
+  if (pathEntryExists(destTarget)) return null;
+
+  const pkgManifest =
+    readPackageJsonObject(join(mapping.destPkgDir, 'package.json')) ??
+    readPackageJsonObject(join(mapping.resolvedTarget, 'package.json'));
+  const entryTargets = collectPackageEntryTargets(pkgManifest);
+
+  for (const entryRel of entryTargets) {
+    if (entryRel === relPath) continue;
+    const destEntry = resolve(mapping.destPkgDir, entryRel);
+    if (!isStrictlyInsideDir(mapping.destPkgDir, destEntry)) continue;
+    if (!pathEntryExists(destEntry)) continue;
+    const srcEntry = resolve(mapping.resolvedTarget, entryRel);
+    if (!pathEntryExists(srcEntry) || BUILT_ARTIFACT_PATH_RE.test(entryRel)) {
+      return entryRel;
+    }
+  }
+
+  return null;
+}
+
+function findUnmappableLocalPackageMutantReason(
+  workspaceDir: string,
+  mutantFile: string,
+): string | null {
+  const absRoot = resolve(workspaceDir);
+  const mutantNorm = normalizeRelPath(mutantFile.replace(/\\/g, '/'));
+  if (!mutantNorm || mutantNorm === '.') return null;
+  const mutantAbs = resolve(absRoot, mutantNorm);
+  if (!isStrictlyInsideDir(absRoot, mutantAbs)) return null;
+
+  for (const mapping of listLocalFileDependencyMappings(workspaceDir)) {
+    if (!isStrictlyInsideDir(mapping.resolvedTarget, mutantAbs)) continue;
+    const relPath = normalizeRelPath(relative(mapping.resolvedTarget, mutantAbs));
+    const entryRel = findUnmappableBuiltEntryPoint(mapping, relPath);
+    if (entryRel) {
+      return `Mutant target '${mutantNorm}' inside local file: dependency '${mapping.pkgName}' does not exist in node_modules/${mapping.pkgName} and cannot update built entry '${entryRel}' without rebuilding`;
+    }
+  }
+  return null;
+}
+
+function materializeLocalFileDependenciesWithState(
+  workspaceDir: string,
+  opts: MaterializeLocalFileDependenciesOptions | undefined,
+  copyState: CopyTreeState,
+): string[] {
+  const mappings = listLocalFileDependencyMappings(workspaceDir);
+  if (mappings.length === 0) return [];
+
+  const overwriteExisting = opts?.overwriteExisting === true;
+  const matchPaths =
+    opts?.onlyMatchingFiles !== undefined
+      ? resolveWorkspaceMatchPaths(workspaceDir, opts.onlyMatchingFiles)
+      : undefined;
+  const materialized: string[] = [];
+
+  for (const mapping of mappings) {
+    const { pkgName, resolvedTarget, realTarget, destPkgDir } = mapping;
+    if (matchPaths !== undefined) {
+      const matchingRelPaths = Array.from(
+        new Set(
+          matchPaths
+            .filter((p) => isStrictlyInsideDir(resolvedTarget, p))
+            .map((p) => normalizeRelPath(relative(resolvedTarget, p))),
+        ),
+      );
+      if (matchingRelPaths.length === 0) {
+        continue;
       }
 
-      copyWorkspaceTree(resolvedTarget, destPkgDir, copyState, true);
-      materialized.push(pkgName);
+      if (!pathEntryExists(destPkgDir)) {
+        copyWorkspaceTree(resolvedTarget, destPkgDir, copyState, true);
+        materialized.push(pkgName);
+        continue;
+      }
+
+      if (!overwriteExisting) continue;
+
+      let destIsRealDir = false;
+      try {
+        const destStat = lstatSync(destPkgDir);
+        destIsRealDir = !destStat.isSymbolicLink() && destStat.isDirectory();
+      } catch {
+        destIsRealDir = false;
+      }
+
+      if (!destIsRealDir) {
+        rmSync(destPkgDir, { recursive: true, force: true });
+        copyWorkspaceTree(resolvedTarget, destPkgDir, copyState, true);
+        materialized.push(pkgName);
+        continue;
+      }
+
+      let overlaidAny = false;
+      for (const relPath of matchingRelPaths) {
+        // Preserve pre-built node_modules/<pkg> artifacts when a source-only file has no installed counterpart.
+        if (findUnmappableBuiltEntryPoint(mapping, relPath)) continue;
+        const srcFile = resolve(resolvedTarget, relPath);
+        const destFile = resolve(destPkgDir, relPath);
+        if (!isStrictlyInsideDir(resolvedTarget, srcFile)) continue;
+        if (!isStrictlyInsideDir(destPkgDir, destFile)) continue;
+        if (overlaySinglePackageFile(srcFile, destFile, realTarget, destPkgDir)) {
+          overlaidAny = true;
+        }
+      }
+      if (overlaidAny) {
+        materialized.push(pkgName);
+      }
+      continue;
     }
+
+    if (pathEntryExists(destPkgDir)) {
+      if (!overwriteExisting) continue;
+      rmSync(destPkgDir, { recursive: true, force: true });
+    }
+
+    copyWorkspaceTree(resolvedTarget, destPkgDir, copyState, true);
+    materialized.push(pkgName);
   }
 
   return materialized;
@@ -271,6 +521,35 @@ export function materializeLocalFileDependencies(
 function prepareAchWorkspaceCopy(srcDir: string, destDir: string): CopyTreeState {
   const copyState = copyWorkspaceTree(srcDir, destDir);
   materializeLocalFileDependenciesWithState(destDir, undefined, copyState);
+  return copyState;
+}
+
+/**
+ * Prepare an isolated ACH workspace copy with target local `file:` dependencies synced
+ * symmetrically for both baseline/head and mutant runs (leaving unrelated packages untouched).
+ */
+function prepareAchTargetWorkspace(
+  stageDir: string,
+  destDir: string,
+  targetFiles: string[],
+  mutantPatch?: { file: string; content: string },
+): CopyTreeState {
+  const copyState = prepareAchWorkspaceCopy(stageDir, destDir);
+  if (mutantPatch) {
+    const targetPath = join(destDir, mutantPatch.file);
+    mkdirSync(dirname(targetPath), { recursive: true });
+    writeFileSync(targetPath, mutantPatch.content, 'utf8');
+  }
+  const syncFiles = mutantPatch
+    ? Array.from(new Set([...targetFiles, mutantPatch.file]))
+    : targetFiles;
+  if (syncFiles.length > 0) {
+    materializeLocalFileDependenciesWithState(
+      destDir,
+      { overwriteExisting: true, onlyMatchingFiles: syncFiles },
+      copyState,
+    );
+  }
   return copyState;
 }
 
@@ -329,6 +608,167 @@ function findUninstalledDeclaredPackage(tempDir: string, output: string): string
     }
   }
   return null;
+}
+
+function extractNodeModulesPackageName(normalizedPath: string): string | null {
+  const marker = '/node_modules/';
+  const idx = normalizedPath.lastIndexOf(marker);
+  if (idx === -1) return null;
+  const rest = normalizedPath.slice(idx + marker.length);
+  if (!rest) return null;
+  const parts = rest.split('/').filter(Boolean);
+  if (parts.length === 0) return null;
+  if (parts[0].startsWith('@')) {
+    if (parts.length < 2) return null;
+    const scoped = `${parts[0]}/${parts[1]}`;
+    return SAFE_NPM_PACKAGE_NAME_RE.test(scoped) ? scoped : null;
+  }
+  return SAFE_NPM_PACKAGE_NAME_RE.test(parts[0]) ? parts[0] : null;
+}
+
+function extractBarePackageName(specifier: string): string | null {
+  if (specifier.startsWith('@')) {
+    const parts = specifier.split('/');
+    if (parts.length < 2) return null;
+    const pkg = `${parts[0]}/${parts[1]}`;
+    return SAFE_NPM_PACKAGE_NAME_RE.test(pkg) ? pkg : null;
+  }
+  const pkg = specifier.split('/')[0] ?? '';
+  return SAFE_NPM_PACKAGE_NAME_RE.test(pkg) ? pkg : null;
+}
+
+function isModuleLoadTargetMatchingMutant(
+  rawTarget: string,
+  importerPath: string | undefined,
+  absRoot: string,
+  realRoot: string,
+  mutantNorm: string,
+  matchingLocalPkgs: Set<string>,
+): boolean {
+  let target = rawTarget.trim();
+  if (!target) return false;
+  if (target.startsWith('file://')) {
+    try {
+      target = fileURLToPath(target);
+    } catch {
+      return false;
+    }
+  }
+
+  const normalizedTarget = target.replace(/\\/g, '/');
+
+  if (target.startsWith('.') && importerPath) {
+    let importer = importerPath.trim();
+    if (importer.startsWith('file://')) {
+      try {
+        importer = fileURLToPath(importer);
+      } catch {
+        importer = '';
+      }
+    }
+    if (importer) {
+      target = resolve(dirname(importer), target);
+    }
+  }
+
+  if (isAbsolute(target)) {
+    const absTarget = resolve(target);
+    const normAbs = absTarget.replace(/\\/g, '/');
+    const nmPkg = extractNodeModulesPackageName(normAbs);
+    if (nmPkg) {
+      return matchingLocalPkgs.has(nmPkg);
+    }
+    let rel: string | null = null;
+    if (isStrictlyInsideDir(absRoot, absTarget)) {
+      rel = normalizeRelPath(relative(absRoot, absTarget));
+    } else if (isStrictlyInsideDir(realRoot, absTarget)) {
+      rel = normalizeRelPath(relative(realRoot, absTarget));
+    }
+    return rel === mutantNorm;
+  }
+
+  if (normalizedTarget.startsWith('.')) {
+    return normalizeRelPath(normalizedTarget) === mutantNorm;
+  }
+
+  const nmPkg = extractNodeModulesPackageName(`/${normalizedTarget}`);
+  if (nmPkg) {
+    return matchingLocalPkgs.has(nmPkg);
+  }
+
+  const barePkg = extractBarePackageName(normalizedTarget);
+  if (barePkg && matchingLocalPkgs.has(barePkg)) {
+    return true;
+  }
+
+  const pyPath = normalizedTarget.replace(/\./g, '/');
+  if (
+    mutantNorm.endsWith('.py') &&
+    (mutantNorm === `${pyPath}.py` || mutantNorm === `${pyPath}/__init__.py`)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function isUnrelatedModuleLoadFailure(
+  workspaceDir: string,
+  mutantFile: string,
+  stdout: string,
+  stderr: string,
+): boolean {
+  const combined = `${stderr}\n${stdout}`;
+  if (!MODULE_LOAD_ERROR_RE.test(combined)) return false;
+  if (/AssertionError|Assertion failed|ERR_ASSERTION/i.test(combined)) return false;
+
+  const absRoot = resolve(workspaceDir);
+  let realRoot = absRoot;
+  try {
+    realRoot = realpathSync(workspaceDir);
+  } catch {
+    realRoot = absRoot;
+  }
+
+  const mutantNorm = normalizeRelPath(mutantFile.replace(/\\/g, '/'));
+  const mutantAbs = resolve(absRoot, mutantNorm);
+  const matchingLocalPkgs = new Set<string>();
+  for (const dep of listLocalFileDependencyMappings(workspaceDir)) {
+    if (isStrictlyInsideDir(dep.resolvedTarget, mutantAbs)) {
+      matchingLocalPkgs.add(dep.pkgName);
+    }
+  }
+
+  const errRe =
+    /Cannot find (?:package|module) ['"`]([^'"`]+)['"`](?: imported from ([^\s\r\n]+))?|No module named ['"`]([^'"`]+)['"`]/g;
+  let sawTarget = false;
+  for (const match of combined.matchAll(errRe)) {
+    const rawTarget = (match[1] ?? match[3] ?? '').trim();
+    if (!rawTarget) continue;
+    sawTarget = true;
+    const importer = match[2]?.trim();
+    if (
+      isModuleLoadTargetMatchingMutant(
+        rawTarget,
+        importer,
+        absRoot,
+        realRoot,
+        mutantNorm,
+        matchingLocalPkgs,
+      )
+    ) {
+      return false;
+    }
+  }
+
+  if (!sawTarget && /\bERR_MODULE_NOT_FOUND\b/.test(combined)) {
+    const mentionsMutant =
+      combined.includes(mutantNorm) ||
+      Array.from(matchingLocalPkgs).some((pkg) => combined.includes(pkg));
+    return !mentionsMutant;
+  }
+
+  return sawTarget;
 }
 
 function discoverTestFiles(rootDir: string): {
@@ -488,6 +928,7 @@ export interface VerifyCatchingTestOptions {
   stageDir: string;
   mutant: GeneratedMutant;
   testCode: string;
+  syncFiles?: string[];
   allowUnsandboxed?: boolean;
   timeoutMs?: number;
   execFn?: (opts: CleanroomExecOptions) => Promise<CleanroomExecResult>;
@@ -546,16 +987,32 @@ export async function verifyCatchingTestInCleanroom(
   opts: VerifyCatchingTestOptions,
 ): Promise<VerifyCatchingTestOutcome> {
   const start = Date.now();
+  const unmappableReason = findUnmappableLocalPackageMutantReason(opts.stageDir, opts.mutant.file);
+  if (unmappableReason) {
+    return {
+      head_rev_passed: false,
+      mutant_failed: false,
+      verified: false,
+      classification: 'candidate',
+      duration_ms: Date.now() - start,
+      stdout_preview: '',
+      stderr_preview: unmappableReason.slice(0, 512),
+      timed_out: false,
+    };
+  }
+
   const execFn = opts.execFn ?? ((o: CleanroomExecOptions) => CleanroomRunner.exec(o));
   const timeoutMs = opts.timeoutMs ?? 15_000;
   const spec = getCandidateRunnerSpec(opts.mutant.file, opts.testCode);
+  const syncFiles =
+    opts.syncFiles && opts.syncFiles.length > 0 ? opts.syncFiles : [opts.mutant.file];
 
   let headPassed = false;
   let headStdout = '';
   let headStderr = '';
   const headTempDir = mkdtempSync(join(tmpdir(), 'tobi-ach-cand-head-'));
   try {
-    prepareAchWorkspaceCopy(opts.stageDir, headTempDir);
+    prepareAchTargetWorkspace(opts.stageDir, headTempDir, syncFiles);
     const candPath = join(headTempDir, spec.relTestPath);
     mkdirSync(dirname(candPath), { recursive: true });
     writeFileSync(candPath, opts.testCode, 'utf8');
@@ -582,11 +1039,10 @@ export async function verifyCatchingTestInCleanroom(
   let mutStderr = '';
   const mutTempDir = mkdtempSync(join(tmpdir(), 'tobi-ach-cand-mut-'));
   try {
-    prepareAchWorkspaceCopy(opts.stageDir, mutTempDir);
-    const targetPath = join(mutTempDir, opts.mutant.file);
-    mkdirSync(dirname(targetPath), { recursive: true });
-    writeFileSync(targetPath, opts.mutant.mutatedContent, 'utf8');
-    materializeLocalFileDependencies(mutTempDir, { overwriteExisting: true });
+    prepareAchTargetWorkspace(opts.stageDir, mutTempDir, syncFiles, {
+      file: opts.mutant.file,
+      content: opts.mutant.mutatedContent,
+    });
     const candPath = join(mutTempDir, spec.relTestPath);
     mkdirSync(dirname(candPath), { recursive: true });
     writeFileSync(candPath, opts.testCode, 'utf8');
@@ -598,7 +1054,12 @@ export async function verifyCatchingTestInCleanroom(
       allowUnsandboxed: opts.allowUnsandboxed,
     });
     timedOut = mutRes.killed_reason === 'timeout';
-    mutantFailed = !timedOut && mutRes.exit_code !== 0;
+    const unrelatedModuleErr =
+      headPassed &&
+      !timedOut &&
+      mutRes.exit_code !== 0 &&
+      isUnrelatedModuleLoadFailure(mutTempDir, opts.mutant.file, mutRes.stdout, mutRes.stderr);
+    mutantFailed = !timedOut && !unrelatedModuleErr && mutRes.exit_code !== 0;
     mutStdout = mutRes.stdout;
     mutStderr = mutRes.stderr;
   } catch (err) {
@@ -700,12 +1161,17 @@ export async function runAchPipeline(opts: AchPipelineOptions): Promise<AchResul
   let baselineTestError: string | undefined;
 
   if (activeMutants.length > 0) {
+    const targetFiles =
+      activeMutants.length > 0
+        ? Array.from(new Set(activeMutants.map((m) => m.file)))
+        : changedFiles;
+
     // Baseline verification on head_rev (stageDir)
     let headRevPassed = false;
     if (runnerSpec.hasTests) {
       const headBaseTemp = mkdtempSync(join(tmpdir(), 'tobi-ach-head-'));
       try {
-        prepareAchWorkspaceCopy(opts.stageDir, headBaseTemp);
+        prepareAchTargetWorkspace(opts.stageDir, headBaseTemp, targetFiles);
         const headRes = await execFn({
           workspaceDir: headBaseTemp,
           command: runnerSpec.command,
@@ -777,14 +1243,24 @@ export async function runAchPipeline(opts: AchPipelineOptions): Promise<AchResul
 
     // Step 4: Execute each active mutant in an isolated temp Cleanroom copy
     for (const mutant of activeMutants) {
+      const unmappableReason = findUnmappableLocalPackageMutantReason(opts.stageDir, mutant.file);
+      if (unmappableReason) {
+        executedMutants.push({
+          ...mutant,
+          status: 'TIMEOUT_ERROR',
+          suppression_reason: unmappableReason,
+          duration_ms: 0,
+        });
+        continue;
+      }
+
       const mutTempDir = mkdtempSync(join(tmpdir(), 'tobi-ach-mut-'));
       const mutStart = Date.now();
       try {
-        prepareAchWorkspaceCopy(opts.stageDir, mutTempDir);
-        const targetPath = join(mutTempDir, mutant.file);
-        mkdirSync(dirname(targetPath), { recursive: true });
-        writeFileSync(targetPath, mutant.mutatedContent, 'utf8');
-        materializeLocalFileDependencies(mutTempDir, { overwriteExisting: true });
+        prepareAchTargetWorkspace(opts.stageDir, mutTempDir, targetFiles, {
+          file: mutant.file,
+          content: mutant.mutatedContent,
+        });
 
         const mutRes = await execFn({
           workspaceDir: mutTempDir,
@@ -799,6 +1275,17 @@ export async function runAchPipeline(opts: AchPipelineOptions): Promise<AchResul
           executedMutants.push({
             ...mutant,
             status: 'TIMEOUT_ERROR',
+            duration_ms: dur,
+          });
+        } else if (
+          headRevPassed &&
+          mutRes.exit_code !== 0 &&
+          isUnrelatedModuleLoadFailure(mutTempDir, mutant.file, mutRes.stdout, mutRes.stderr)
+        ) {
+          executedMutants.push({
+            ...mutant,
+            status: 'TIMEOUT_ERROR',
+            suppression_reason: 'Unrelated module/dependency loading error during mutant execution',
             duration_ms: dur,
           });
         } else {
@@ -850,6 +1337,7 @@ export async function runAchPipeline(opts: AchPipelineOptions): Promise<AchResul
               stageDir: opts.stageDir,
               mutant,
               testCode,
+              syncFiles: targetFiles,
               allowUnsandboxed: opts.allowUnsandboxed,
               timeoutMs,
               execFn,
