@@ -80,9 +80,26 @@ function buildTempReproCommand(repro: NonNullable<CriticHypothesis['repro_script
   }
 
   // Write the repro script into isolated $TMPDIR (/tmp in Cleanroom) so workspace stays untouched
+  const isWin = process.platform === 'win32';
+  const nodeRun = (exe: string, exeArgs: string[], fname: string) => ({
+    command: process.execPath,
+    args: [
+      '-e',
+      `const fs=require('fs'),p=require('path'),cp=require('child_process');` +
+      `const dir=process.env.TMPDIR||process.env.TEMP||require('os').tmpdir();` +
+      `const f=p.join(dir,process.argv[1]);` +
+      `fs.writeFileSync(f,fs.readFileSync(0));` +
+      `const r=cp.spawnSync(${JSON.stringify(exe)},[${exeArgs.map(a => JSON.stringify(a)).join(',')}${exeArgs.length ? ',' : ''}f],{stdio:'inherit',windowsHide:true});` +
+      `process.exit(r.status??1);`,
+      fname,
+    ],
+    stdin: repro.code,
+  });
+
   switch (repro.language) {
     case 'python': {
       const fname = safeReproFilename(repro.filename, 'repro.py');
+      if (isWin) return nodeRun('python', [], fname);
       return {
         command: 'sh',
         args: ['-c', 'f="$TMPDIR/$1"; cat > "$f" && exec python3 "$f"', '_', fname],
@@ -99,6 +116,7 @@ function buildTempReproCommand(repro: NonNullable<CriticHypothesis['repro_script
     }
     case 'go': {
       const fname = safeReproFilename(repro.filename, 'repro.go');
+      if (isWin) return nodeRun('go', ['run'], fname);
       return {
         command: 'sh',
         args: ['-c', 'f="$TMPDIR/$1"; cat > "$f" && exec go run "$f"', '_', fname],
@@ -108,6 +126,7 @@ function buildTempReproCommand(repro: NonNullable<CriticHypothesis['repro_script
     case 'node':
     default: {
       const fname = safeReproFilename(repro.filename, 'repro.mjs');
+      if (isWin) return nodeRun(process.execPath, [], fname);
       return {
         command: 'sh',
         args: ['-c', 'f="$TMPDIR/$1"; cat > "$f" && exec node "$f"', '_', fname],

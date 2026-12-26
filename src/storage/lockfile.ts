@@ -167,7 +167,8 @@ export async function withProjectLock<T>(
         if (code === 'ENOENT') {
           continue;
         }
-        if (code !== 'EEXIST') {
+        const isWinTransient = process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES');
+        if (code !== 'EEXIST' && !isWinTransient) {
           throw err;
         }
 
