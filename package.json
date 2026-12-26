@@ -2,12 +2,25 @@
   "name": "tobi-verify",
   "version": "2.0.0",
   "description": "Anti-tampering verification & proof-carrying evidence engine",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Tobi-hq/tobi-verify.git"
+  },
   "type": "module",
   "engines": {
     "node": ">=22.0.0"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "skills",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "CREDITS.md"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
